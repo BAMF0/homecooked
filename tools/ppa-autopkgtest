@@ -1,0 +1,2559 @@
+#!/usr/bin/env python3
+# ------------------------------------------------------------------------------
+# ppa-autopkgtest: interactive trigger + status dashboard for PPA autopkgtests
+#
+# Triggers tests via https://autopkgtest.ubuntu.com/request.cgi and renders a
+# live status matrix (queued / running / pass / fail) for a Launchpad PPA.
+#
+# Auth (required by the server; anonymous requests get HTTP 403):
+#   ~/.config/ppa-autopkgtest/auth  (chmod 600) with one of:
+#     x-api-key=<lp-user>:<api-key>   # issued by Ubuntu Release Management
+#     cookie=<name>=<value>           # SSO session cookie from your browser
+#   or environment: PPA_AUTOPKGTEST_API_KEY / PPA_AUTOPKGTEST_COOKIE
+#
+# Shell completion:  source <(ppa-autopkgtest completion zsh)   # or bash
+# ------------------------------------------------------------------------------
+
+import argparse
+import concurrent.futures
+import gzip
+import base64
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from datetime import datetime, timezone
+
+__version__ = "0.1.0"
+
+BASE = "https://autopkgtest.ubuntu.com"
+LP_API = "https://api.launchpad.net/1.0"
+UA = "ppa-autopkgtest/%s" % __version__
+
+KNOWN_RELEASES = [
+    "xenial", "bionic", "focal", "jammy", "noble",
+    "oracular", "plucky", "questing", "resolute", "stonking",
+]
+# architectures known to the autopkgtest cloud (from queues.json)
+KNOWN_ARCHES = ["amd64", "amd64v3", "arm64", "armhf", "i386", "ppc64el", "s390x"]
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]+$")
+VERSION_RE = re.compile(r"^[a-zA-Z0-9.+:~-]+$")
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "ppa-autopkgtest",
+)
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "ppa-autopkgtest",
+)
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+    "ppa-autopkgtest",
+)
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config")
+AUTH_FILE = os.path.join(CONFIG_DIR, "auth")
+HISTORY_FILE = os.path.join(STATE_DIR, "history.jsonl")
+RESULT_CACHE = os.path.join(CACHE_DIR, "results")
+COMPL_CACHE = os.path.join(CACHE_DIR, "completion")
+
+
+# --------------------------------------------------------------------------
+# terminal cosmetics
+# --------------------------------------------------------------------------
+
+class Theme:
+    def __init__(self, enabled, ascii_only=False):
+        self.enabled = enabled
+        self.ascii = ascii_only
+
+    def c(self, text, code):
+        if not self.enabled or not text:
+            return text
+        return "\033[%sm%s\033[0m" % (code, text)
+
+    def bold(self, t): return self.c(t, "1")
+    def dim(self, t): return self.c(t, "2")
+    def red(self, t): return self.c(t, "31")
+    def green(self, t): return self.c(t, "32")
+    def yellow(self, t): return self.c(t, "33")
+    def blue(self, t): return self.c(t, "34")
+    def magenta(self, t): return self.c(t, "35")
+    def cyan(self, t): return self.c(t, "36")
+
+
+def make_theme(ascii_only=False):
+    enabled = (
+        sys.stdout.isatty()
+        and os.environ.get("NO_COLOR") is None
+        and os.environ.get("TERM", "dumb") != "dumb"
+    )
+    return Theme(enabled, ascii_only)
+
+
+def vis_len(s):
+    """Visible length of a string containing ANSI escapes."""
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+
+def die(msg, code=2):
+    print("ppa-autopkgtest: error: %s" % msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def human_secs(secs):
+    secs = int(secs)
+    if secs < 60:
+        return "%ds" % secs
+    if secs < 3600:
+        return "%dm%02ds" % (secs // 60, secs % 60)
+    return "%dh%02dm" % (secs // 3600, (secs % 3600) // 60)
+
+
+# --------------------------------------------------------------------------
+# spinner — animated braille progress on stderr (context manager)
+# --------------------------------------------------------------------------
+
+class Spinner:
+    """Animated braille spinner on stderr. Disabled when not a TTY or
+    NO_COLOR is set. Use as a context manager:
+
+        with Spinner("Fetching…") as sp:
+            result = fetch()
+            sp.label = "Fetching… %d done" % count
+    """
+
+    CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, label="", enabled=True):
+        self.label = label
+        self.enabled = (
+            enabled and sys.stderr.isatty()
+            and os.environ.get("NO_COLOR") is None
+        )
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def _spin(self):
+        i = 0
+        while not self._stop.wait(0.12):
+            with self._lock:
+                sys.stderr.write("\r%s %s" % (self.CHARS[i % 10], self.label))
+                sys.stderr.flush()
+            i += 1
+
+    def start(self):
+        if not self.enabled:
+            return
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        if self.enabled:
+            with self._lock:
+                sys.stderr.write("\r\033[K")
+                sys.stderr.flush()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+
+# --------------------------------------------------------------------------
+# config / auth / state
+# --------------------------------------------------------------------------
+
+def read_kv_file(path):
+    data = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return data
+
+
+def load_config():
+    return read_kv_file(CONFIG_FILE)
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        for k in sorted(cfg):
+            f.write("%s=%s\n" % (k, cfg[k]))
+    os.replace(tmp, CONFIG_FILE)
+
+
+def load_auth():
+    """Return (kind, value): ('api-key'|'cookie'|None, value)."""
+    key = os.environ.get("PPA_AUTOPKGTEST_API_KEY")
+    if key:
+        return "api-key", key
+    cookie = os.environ.get("PPA_AUTOPKGTEST_COOKIE")
+    if cookie:
+        return "cookie", cookie
+    data = read_kv_file(AUTH_FILE)
+    if "x-api-key" in data:
+        return "api-key", data["x-api-key"]
+    if "cookie" in data:
+        return "cookie", data["cookie"]
+    return None, None
+
+
+AUTH_HELP = """\
+authentication is required (the server answers anonymous requests with 403).
+Run:  ppa-autopkgtest auth login
+or set up {auth} (chmod 600) with either:
+      x-api-key=<lp-user>:<api-key>   # API key from Ubuntu Release Management
+      cookie=session=<value>          # SSO session cookie, exported from your browser
+or environment variables:
+      PPA_AUTOPKGTEST_API_KEY='user:key'  /  PPA_AUTOPKGTEST_COOKIE='session=value'
+""".format(auth=AUTH_FILE)
+
+
+# --------------------------------------------------------------------------
+# auth: probe, inspect, import, save
+# --------------------------------------------------------------------------
+
+def mask(value, keep=10):
+    if not value:
+        return ""
+    if len(value) <= keep:
+        return value + "…"
+    return value[:keep] + "…"
+
+
+def save_auth(kind, value):
+    """Write credentials to the auth file with mode 0600."""
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(AUTH_FILE, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("%s=%s\n" % ("x-api-key" if kind == "api-key" else "cookie",
+                                 value))
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def clear_auth():
+    try:
+        os.unlink(AUTH_FILE)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def probe_auth(auth):
+    """Probe request.cgi with a deliberately-invalid request; return
+    (ok, nickname_or_reason).
+
+    Uses release=__probe__ (guaranteed 404) which still renders the Logout
+    link when authenticated. Never submits a real test.
+    Authenticated -> 4xx + 'Logout <nick>'. Unauthenticated -> 403 + login form."""
+    url = (BASE + "/request.cgi?release=__probe__&arch=amd64"
+           "&package=casper&trigger=casper/1.0")
+    status, body = http_get(url, auth=auth, timeout=30)
+    m = re.search(r"Logout\s+([A-Za-z0-9_.-]+)", body)
+    if m:
+        return True, m.group(1)
+    if status == 403 and "Log in with Ubuntu SSO" in body:
+        return False, "not authenticated (cookie missing or expired)"
+    if status == 429:
+        return False, "rate limited by the server; wait and retry"
+    if status == 0:
+        return False, body
+    return False, "unexpected HTTP %s" % status
+
+
+def inspect_cookie(value):
+    """Decode a Flask signed session cookie's payload to a dict (best-effort).
+
+    Format: base64url(payload).timestamp.signature  (payload may be a JSON
+    string or zlib-compressed). Returns {} on failure."""
+    if not value or "." not in value:
+        return {}
+    payload = value.split(".", 1)[0]
+    pad = "=" * (-len(payload) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(payload + pad)
+    except (ValueError, base64.binascii.Error):
+        return {}
+    for decoder in (lambda b: json.loads(b.decode("utf-8", "replace")),
+                    lambda b: json.loads(
+                        zlib.decompress(b).decode("utf-8", "replace"))):
+        try:
+            data = decoder(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    return {}
+
+
+def parse_cookie_input(text):
+    """Liberal cookie parser. Accepts a raw 'name=value' pair, a 'Cookie:'
+    header line, a multi-pair header value, or a full curl command copied from
+    browser devtools ('Copy as cURL'). Returns the cookie header value or None."""
+    if not text:
+        return None
+    s = text.strip()
+    # full curl command: extract -H 'Cookie: ...' / --header "Cookie: ..."
+    m = re.search(r"(?:-H|--header)\s+['\"]Cookie:\s*([^'\"]+)['\"]", s)
+    if m:
+        return m.group(1).strip()
+    # 'Cookie: ...' header line
+    if s.lower().startswith("cookie:"):
+        return s.split(":", 1)[1].strip()
+    # raw pair(s): 'session=...' or 'session=...; other=...'
+    if re.match(r"^\s*[A-Za-z0-9_-]+=", s):
+        return s.strip()
+    return None
+
+
+def firefox_profile_dirs():
+    """Yield existing Firefox profile directories (deb, snap, flatpak)."""
+    homes = [
+        os.path.expanduser("~/.mozilla/firefox"),
+        os.path.expanduser("~/snap/firefox/common/.mozilla/firefox"),
+        os.path.expanduser(
+            "~/.var/app/org.mozilla.firefox/.mozilla/firefox"),
+    ]
+    for base in homes:
+        if not os.path.isdir(base):
+            continue
+        try:
+            for entry in sorted(os.listdir(base)):
+                prof = os.path.join(base, entry)
+                if os.path.isdir(prof) and os.path.exists(
+                        os.path.join(prof, "cookies.sqlite")):
+                    yield prof
+        except OSError:
+            continue
+
+
+def firefox_session_cookie():
+    """Return (cookie_value, expiry_epoch_seconds) for autopkgtest.ubuntu.com
+    from Firefox, or None. Reads cookies.sqlite read-only/immutable.
+
+    Firefox stores moz_cookies.expiry in milliseconds since epoch (newer
+    builds) or seconds (older); normalize to seconds."""
+    now = time.time()
+    for prof in firefox_profile_dirs():
+        db = os.path.join(prof, "cookies.sqlite")
+        try:
+            con = sqlite3.connect(
+                "file:%s?immutable=1" % db, uri=True, timeout=5)
+        except sqlite3.Error:
+            continue
+        try:
+            cur = con.cursor()
+            cur.execute(
+                "SELECT name, value, expiry FROM moz_cookies "
+                "WHERE host LIKE '%autopkgtest.ubuntu.com' ORDER BY expiry DESC")
+            best = None
+            for name, value, expiry in cur.fetchall():
+                if name != "session":
+                    continue
+                # normalize milliseconds -> seconds (heuristic: > year 33000)
+                if expiry > 1e12:
+                    expiry = expiry / 1000.0
+                if expiry > now:
+                    if best is None or expiry > best[1]:
+                        best = (value, expiry)
+            if best:
+                return best
+        except sqlite3.Error:
+            continue
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return None
+
+
+def cmd_auth(args):
+    th = make_theme()
+
+    if args.action == "clear":
+        if clear_auth():
+            print(th.green("✔ removed %s" % AUTH_FILE))
+        else:
+            print(th.dim("no credentials to remove (%s absent)" % AUTH_FILE))
+        return 0
+
+    if args.action == "status":
+        kind, value = load_auth()
+        if not kind:
+            print(th.dim("no credentials configured"))
+            print("run: %s auth login" % th.bold("ppa-autopkgtest"))
+            return 1
+        label = "api-key" if kind == "api-key" else "cookie"
+        nick = ""
+        if kind == "cookie":
+            info = inspect_cookie(value)
+            nick = info.get("nickname", "")
+        if nick:
+            print("stored %s for %s%s" % (
+                label, th.bold(nick),
+                "  (value: %s)" % th.dim(mask(value)) if value else ""))
+        else:
+            print("stored %s  (value: %s)" % (label, th.dim(mask(value))))
+        ok, detail = probe_auth((kind, value))
+        if ok:
+            print(th.green("✔ authenticated as %s" % detail))
+            return 0
+        print(th.red("✖ %s" % detail))
+        print("run: ppa-autopkgtest auth login")
+        return 1
+
+    # --- login -------------------------------------------------------------
+    kind, value = load_auth()
+    if kind:
+        ok, detail = probe_auth((kind, value))
+        if ok:
+            label = "api key" if kind == "api-key" else "session cookie"
+            print(th.green("already authenticated as %s (%s)" % (detail, label)))
+            if not args.force:
+                if sys.stdin.isatty():
+                    try:
+                        ans = input("replace with new credentials? [y/N] "
+                                    ).strip().lower()
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        return 0
+                    if ans not in ("y", "yes"):
+                        return 0
+                else:
+                    return 0
+
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+
+    def try_save(kind2, value2):
+        ok, detail = probe_auth((kind2, value2))
+        if ok:
+            save_auth(kind2, value2)
+            print(th.green("✔ authenticated as %s" % detail))
+            print(th.dim("  stored in %s" % AUTH_FILE))
+            return True
+        print(th.red("✖ %s" % detail))
+        if kind2 == "cookie":
+            print(th.dim("  the cookie may be expired, wrong, or from a "
+                         "different browser session"))
+        return False
+
+    # explicit flags (non-interactive paths)
+    if args.api_key:
+        if not ":" in args.api_key:
+            die("api key must be 'user:key'")
+        return 0 if try_save("api-key", args.api_key) else 1
+    if args.cookie is not None:
+        cookie = args.cookie
+        if cookie == "-":
+            cookie = sys.stdin.read().strip()
+        parsed = parse_cookie_input(cookie)
+        if not parsed:
+            die("could not parse a cookie from the given input")
+        return 0 if try_save("cookie", parsed) else 1
+    if args.firefox:
+        found = firefox_session_cookie()
+        if not found:
+            print(th.red("✖ no autopkgtest session cookie found in Firefox "
+                         "(is autopkgtest.ubuntu.com logged in in Firefox?)"))
+            return 1
+        value, expiry = found
+        when = datetime.fromtimestamp(expiry).strftime("%Y-%m-%d")
+        print(th.dim("found Firefox session cookie (expires %s)" % when))
+        return 0 if try_save("cookie", "session=" + value) else 1
+
+    # interactive wizard
+    if not interactive:
+        die("non-interactive login needs --firefox, --cookie, or --api-key")
+
+    print(th.bold("How do you want to authenticate?"))
+    print("  1) Import from Firefox (auto-detected)")
+    print("  2) Paste a session cookie / 'Copy as cURL' from your browser")
+    print("  3) Enter an API key (user:key)")
+    try:
+        choice = input("  choice [1] ").strip() or "1"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 0
+
+    if choice == "1":
+        found = firefox_session_cookie()
+        if not found:
+            print(th.yellow(
+                "  no autopkgtest session cookie in Firefox; "
+                "log into autopkgtest.ubuntu.com in Firefox first, "
+                "then re-run, or use option 2."))
+            return 1
+        value, expiry = found
+        when = datetime.fromtimestamp(expiry).strftime("%Y-%m-%d")
+        info = inspect_cookie("session=" + value)
+        nick = info.get("nickname", "(unknown)")
+        print(th.dim("  Firefox session cookie: %s (expires %s)" % (nick, when)))
+        return 0 if try_save("cookie", "session=" + value) else 1
+
+    if choice == "2":
+        print(th.dim("  Open https://autopkgtest.ubuntu.com → 'Log in with "
+                     "Ubuntu SSO' in your browser,"))
+        print(th.dim("  then F12 → Network → reload → click any request.cgi "
+                     "request → right-click → 'Copy as cURL'."))
+        print(th.dim("  (or just copy the Cookie header value / a "
+                     "'session=…' pair.)"))
+        print()
+        for _ in range(3):
+            try:
+                pasted = input("  paste here: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            parsed = parse_cookie_input(pasted)
+            if not parsed:
+                print(th.yellow("  couldn't parse that; try again."))
+                continue
+            if try_save("cookie", parsed):
+                return 0
+        return 1
+
+    if choice == "3":
+        for _ in range(3):
+            try:
+                key = input("  api key (user:key): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if ":" not in key:
+                print(th.yellow("  expected 'user:key'; try again."))
+                continue
+            if try_save("api-key", key):
+                return 0
+        return 1
+
+    die("invalid choice %r" % choice)
+    return 1
+
+
+def history_append(records):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(HISTORY_FILE, "a") as f:
+        for r in records:
+            f.write(json.dumps(r, sort_keys=True) + "\n")
+
+
+def last_batch(release, ppa):
+    """Return set of (package, arch) from the most recent trigger batch."""
+    batch_id = None
+    cells = set()
+    try:
+        with open(HISTORY_FILE) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("release") != release or r.get("ppa") != ppa:
+                    continue
+                if r.get("outcome") not in ("queued", "already"):
+                    continue
+                if r.get("batch") != batch_id:
+                    batch_id = r.get("batch")
+                    cells = set()
+                cells.add((r.get("package"), r.get("arch")))
+    except OSError:
+        pass
+    return cells
+
+
+# --------------------------------------------------------------------------
+# completion caches (pure-shell completion scripts read these files)
+# --------------------------------------------------------------------------
+
+def _atomic_write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.replace(tmp, path)
+
+
+def _read_lines(path):
+    try:
+        with open(path) as f:
+            return {l.strip() for l in f if l.strip()}
+    except OSError:
+        return set()
+
+
+def refresh_completion_caches(release=None, ppa=None, packages=None):
+    """Best-effort refresh of the cache files read by shell completions."""
+    try:
+        rels = set(KNOWN_RELEASES)
+        ppas = set()
+        try:
+            with open(HISTORY_FILE) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("release"):
+                        rels.add(r["release"])
+                    if r.get("ppa"):
+                        ppas.add(r["ppa"])
+        except OSError:
+            pass
+        cfg = load_config()
+        if cfg.get("release"):
+            rels.add(cfg["release"])
+        if cfg.get("ppa"):
+            ppas.add(cfg["ppa"])
+        if release:
+            rels.add(release)
+        if ppa:
+            ppas.add(ppa)
+        # merge with previous cache content (never shrink on partial refreshes)
+        rels |= _read_lines(os.path.join(COMPL_CACHE, "releases"))
+        ppas |= _read_lines(os.path.join(COMPL_CACHE, "ppas"))
+        _atomic_write(os.path.join(COMPL_CACHE, "releases"),
+                      "\n".join(sorted(rels)) + "\n")
+        _atomic_write(os.path.join(COMPL_CACHE, "arches"),
+                      "\n".join(KNOWN_ARCHES) + "\n")
+        _atomic_write(os.path.join(COMPL_CACHE, "ppas"),
+                      "\n".join(sorted(ppas)) + "\n")
+        if packages and ppa and release:
+            names = sorted({p for p, _ in packages})
+            key = "packages--%s--%s" % (ppa.replace("/", "-"), release)
+            _atomic_write(os.path.join(COMPL_CACHE, key),
+                          "\n".join(names) + "\n")
+            _atomic_write(os.path.join(COMPL_CACHE, "packages"),
+                          "\n".join(names) + "\n")
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+# The site answers "unknown" client UAs with an anti-crawler JS challenge:
+# HTTP 429 + <script>document.cookie='not_a_crawler=1';location.reload()</script>
+# Solve it programmatically: extract the cookie and retry once with it set.
+_CHALLENGE_RE = re.compile(r"document\.cookie='([^']+)'")
+_challenge_cookies = {}
+
+
+def _solve_challenge(host, body):
+    m = _CHALLENGE_RE.search(body or "")
+    if m and "location.reload" in body:
+        _challenge_cookies[host] = m.group(1)
+        return True
+    return False
+
+
+def http_get(url, auth=None, timeout=30, retries=1):
+    """GET url. Return (status, body). auth=(kind, value) adds a Cookie header.
+    Decompresses gzip. Returns (0, error-message) on network failure."""
+    host = urllib.parse.urlsplit(url).netloc
+    headers = {"User-Agent": UA, "Accept-Encoding": "gzip"}
+    cookies = []
+    if host in _challenge_cookies:
+        cookies.append(_challenge_cookies[host])
+    if auth and auth[0] == "api-key":
+        cookies.append("X-Api-Key=" + auth[1])
+    elif auth and auth[0] == "cookie":
+        cookies.append(auth[1])
+    if cookies:
+        headers["Cookie"] = "; ".join(cookies)
+    req = urllib.request.Request(url, headers=headers)
+    last_err = None
+    for _ in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                return resp.status, body.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            if e.code == 429 and _solve_challenge(host, body):
+                return http_get(url, auth=auth, timeout=timeout, retries=retries)
+            return e.code, body
+        except (urllib.error.URLError, OSError) as e:
+            last_err = e
+            time.sleep(0.5)
+    return 0, "network error: %s" % last_err
+
+
+def http_get_bytes(url, timeout=60):
+    host = urllib.parse.urlsplit(url).netloc
+    headers = {"User-Agent": UA, "Accept-Encoding": "gzip"}
+    if host in _challenge_cookies:
+        headers["Cookie"] = _challenge_cookies[host]
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            return body
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        if e.code == 429 and _solve_challenge(host, body):
+            return http_get_bytes(url, timeout=timeout)
+        raise
+
+
+# --------------------------------------------------------------------------
+# Launchpad API
+# --------------------------------------------------------------------------
+
+def fetch_ppa_sources(ppa, release, spinner=True):
+    """Return [(source_name, version)] published in ppa (owner/name) for release.
+
+    Uses the anonymous Launchpad API. Raises RuntimeError on failure."""
+    owner, _, name = ppa.partition("/")
+    if not owner or not name:
+        raise RuntimeError("invalid PPA spec %r (expected owner/name)" % ppa)
+    entries = []
+    start = 0
+    sp = Spinner("Fetching sources from ppa:%s (%s)…" % (ppa, release),
+                 enabled=spinner) if spinner else None
+    if sp:
+        sp.start()
+    try:
+        while True:
+            qs = urllib.parse.urlencode({
+                "ws.op": "getPublishedSources",
+                "distro_series": "%s/ubuntu/%s" % (LP_API, release),
+                "status": "Published",
+                "exact_match": "true",
+                "ws.size": "200",
+                "ws.start": str(start),
+            })
+            url = "%s/~%s/+archive/ubuntu/%s?%s" % (LP_API, owner, name, qs)
+            status, body = http_get(url, timeout=30)
+            if status == 404:
+                raise RuntimeError("PPA %s not found (or is private)" % ppa)
+            if status != 200:
+                raise RuntimeError("Launchpad API returned HTTP %s" % status)
+            try:
+                data = json.loads(body)
+            except ValueError:
+                raise RuntimeError("Launchpad API returned invalid JSON")
+            batch = [(e["source_package_name"], e["source_package_version"])
+                     for e in data.get("entries", [])]
+            entries.extend(batch)
+            total = data.get("total_size", len(entries))
+            if sp:
+                sp.label = "Fetching sources… %d/%d" % (len(entries), total)
+            if not batch or len(entries) >= total:
+                break
+            start += len(batch)
+    finally:
+        if sp:
+            sp.stop()
+    # dedupe by package name, keep first (newest) entry
+    seen = {}
+    for pkg, ver in entries:
+        seen.setdefault(pkg, ver)
+    return sorted(seen.items())
+
+
+# --------------------------------------------------------------------------
+# interactive selection (fzf with plain-prompt fallback)
+# --------------------------------------------------------------------------
+
+def have_fzf():
+    return shutil.which("fzf") is not None
+
+
+def fzf_multi(items, header, preselect_all=False):
+    """Multi-select from items via fzf. Returns list of selected raw lines,
+    [] if nothing selected, or None if aborted."""
+    cmd = [
+        "fzf", "--multi", "--layout=reverse", "--height=~70%",
+        "--prompt=❯ ", "--marker=✓", "--header=" + header,
+        "--bind=ctrl-a:toggle-all",
+        "--bind=space:toggle",
+        "--bind=tab:down",
+    ]
+    if preselect_all:
+        cmd.append("--bind=load:select-all")
+    proc = subprocess.run(
+        cmd, input="\n".join(items), text=True, capture_output=True)
+    if proc.returncode == 130:
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    out = [l for l in proc.stdout.splitlines() if l.strip()]
+    return out
+
+
+def prompt_multi(items, header):
+    """Numbered-list fallback. Returns selected raw lines or None on abort."""
+    print(header)
+    for i, it in enumerate(items, 1):
+        print("  %2d) %s" % (i, it))
+    print("  selection: 'all', 'none', or numbers/ranges e.g. 1,3-5  [all]")
+    try:
+        answer = input("  > ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if answer in ("", "all"):
+        return items
+    if answer == "none":
+        return []
+    picked = []
+    for tok in re.split(r"[,\s]+", answer):
+        if not tok:
+            continue
+        m = re.match(r"^(\d+)(?:-(\d+))?$", tok)
+        if not m:
+            print("  ignoring invalid token %r" % tok)
+            continue
+        lo = int(m.group(1))
+        hi = int(m.group(2) or lo)
+        for n in range(lo, hi + 1):
+            if 1 <= n <= len(items):
+                picked.append(items[n - 1])
+    return picked
+
+
+def select_multi(items, header, preselect_all=False):
+    if not sys.stdin.isatty():
+        return None
+    if have_fzf():
+        return fzf_multi(items, header, preselect_all=preselect_all)
+    return prompt_multi(items, header)
+
+
+def prompt_value(label, default=None):
+    hint = " [%s]" % default if default else ""
+    try:
+        val = input("%s%s: " % (label, hint)).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return val or default
+
+
+# --------------------------------------------------------------------------
+# triggering
+# --------------------------------------------------------------------------
+
+def build_trigger_url(release, arch, package, version, ppa):
+    qs = urllib.parse.urlencode([
+        ("release", release),
+        ("package", package),
+        ("arch", arch),
+        ("trigger", "%s/%s" % (package, version)),
+        ("ppa", ppa),
+    ])
+    return "%s/request.cgi?%s" % (BASE, qs)
+
+
+def strip_html(text):
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+
+
+def classify_response(status, body):
+    """Return (outcome, detail). outcome in:
+    queued | already | auth | forbidden | bad-request | not-found |
+    rate-limited | error"""
+    if status == 200 and "Test request submitted" in body:
+        return "queued", ""
+    text = strip_html(body)
+    if status == 403 and "Test already queued" in text:
+        return "already", "already queued"
+    if status == 403 and "Test already running" in text:
+        return "already", "already running"
+    if status == 403 and "Log in with Ubuntu SSO" in body:
+        return "auth", "SSO login required (cookie missing or expired)"
+    if status == 403 and "not allowed to" in text:
+        m = re.search(r"You (?:are not allowed|submitted an invalid request)[^<]*",
+                      body)
+        return "forbidden", strip_html(m.group(0)) if m else "forbidden"
+    if status == 429:
+        return "rate-limited", "too many requests"
+    if status == 404:
+        return "not-found", text.splitlines()[0] if text else "not found"
+    if status == 400:
+        return "bad-request", text.splitlines()[0] if text else "bad request"
+    if status == 0:
+        return "error", body
+    return "error", "HTTP %s: %s" % (status, text[:120])
+
+
+def cmd_trigger(args):
+    th = make_theme()
+    cfg = load_config()
+
+    release = args.release or cfg.get("release")
+    ppa = args.ppa or cfg.get("ppa")
+    if not release:
+        release = prompt_value("Ubuntu release (e.g. stonking)")
+        if not release:
+            die("no release given")
+    if not ppa:
+        ppa = prompt_value("PPA (owner/name, e.g. bamf0/my-ppa)")
+        if not ppa:
+            die("no PPA given")
+    owner, _, ppa_name = ppa.partition("/")
+    if not owner or not ppa_name:
+        die("invalid PPA %r (expected owner/name)" % ppa)
+
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+
+    # --- package list -----------------------------------------------------
+    if args.packages:
+        wanted = []
+        for item in args.packages.split(","):
+            item = item.strip()
+            if item:
+                wanted.append(item)
+        sources = []
+        versions = {}
+        if any("=" not in w for w in wanted):
+            print("Fetching published sources for ppa:%s (%s)…" % (ppa, release))
+            try:
+                sources = fetch_ppa_sources(ppa, release)
+                versions = dict(sources)
+            except RuntimeError as e:
+                print(th.yellow("warning: %s" % e), file=sys.stderr)
+        selected = []
+        for w in wanted:
+            if "=" in w:
+                pkg, ver = w.split("=", 1)
+            else:
+                pkg, ver = w, versions.get(w)
+                if ver is None:
+                    die("package %r not found in PPA %s (%s); "
+                        "use %s=VERSION to set it explicitly"
+                        % (w, ppa, release, w))
+            selected.append((pkg, ver))
+    else:
+        if not interactive:
+            die("non-interactive use requires --packages")
+        print("Fetching published sources for ppa:%s (%s)…" % (ppa, release))
+        try:
+            sources = fetch_ppa_sources(ppa, release)
+        except RuntimeError as e:
+            print(th.yellow("warning: %s" % e), file=sys.stderr)
+            sources = []
+        if sources:
+            items = ["%-28s %s" % (p, v) for p, v in sources]
+            picked = select_multi(
+                items,
+                "Select packages to test (SPACE=toggle, CTRL-A=all, ENTER=accept)",
+                preselect_all=True,
+            )
+            if picked is None:
+                die("aborted", 130)
+            names = {l.split()[0] for l in picked}
+            selected = [(p, v) for p, v in sources if p in names]
+        else:
+            print("Enter packages as name=version, one per line; "
+                  "empty line finishes:")
+            selected = []
+            while True:
+                line = prompt_value("package")
+                if not line:
+                    break
+                if "=" not in line:
+                    print("  expected name=version")
+                    continue
+                pkg, ver = line.split("=", 1)
+                selected.append((pkg.strip(), ver.strip()))
+    if not selected:
+        die("no packages selected")
+
+    # --- architectures ----------------------------------------------------
+    if args.arch:
+        arches = [a.strip() for a in args.arch.split(",") if a.strip()]
+    elif interactive:
+        saved = (cfg.get("arches") or "amd64").split(",")
+        picked = select_multi(
+            KNOWN_ARCHES,
+            "Architectures (SPACE=toggle, ENTER=accept; empty = %s)"
+            % ",".join(saved),
+        )
+        if picked is None:
+            die("aborted", 130)
+        arches = picked or saved
+    else:
+        saved = cfg.get("arches")
+        if not saved:
+            die("non-interactive use requires --arch")
+        arches = saved.split(",")
+    for a in arches:
+        if a not in KNOWN_ARCHES:
+            print(th.yellow("warning: unknown architecture %r" % a),
+                  file=sys.stderr)
+
+    # --- validation -------------------------------------------------------
+    jobs = []
+    for pkg, ver in selected:
+        if not NAME_RE.match(pkg):
+            die("invalid source package name %r" % pkg)
+        if not VERSION_RE.match(ver):
+            die("invalid version %r (allowed: a-z A-Z 0-9 . + : ~ -)" % ver)
+        for arch in arches:
+            jobs.append((pkg, ver, arch))
+
+    # --- plan -------------------------------------------------------------
+    print()
+    print(th.bold("Test requests: %s · ppa:%s" % (release, ppa)))
+    pkg_w = min(28, max(len(p) for p, _, _ in jobs))
+    for pkg, ver in selected:
+        print("  %-*s %-20s → %s" % (pkg_w, pkg, ver, " ".join(arches)))
+    print("  %d package(s) × %d arch(es) = %d request(s)"
+          % (len(selected), len(arches), len(jobs)))
+
+    if args.dry_run:
+        print()
+        for pkg, ver, arch in jobs:
+            print(build_trigger_url(release, arch, pkg, ver, ppa))
+        print(th.dim("dry run: nothing submitted"))
+        return 0
+
+    auth = load_auth()
+    if not auth[0]:
+        die("no credentials configured.\n" + AUTH_HELP)
+
+    if not args.yes:
+        if not interactive:
+            die("refusing to submit without confirmation; pass --yes")
+        try:
+            answer = input("Submit %d request(s)? [y/N] " % len(jobs)).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            die("aborted", 130)
+        if answer.lower() not in ("y", "yes"):
+            die("aborted", 130)
+
+    # --- submit -----------------------------------------------------------
+    return _submit_jobs(jobs, release, ppa, owner, ppa_name, auth, th,
+                        concurrency=args.concurrency, cfg=cfg,
+                        no_save=args.no_save, arches=arches)
+
+
+def _submit_jobs(jobs, release, ppa, owner, ppa_name, auth, th,
+                 concurrency=4, cfg=None, no_save=False, arches=None):
+    """Submit jobs in parallel with pacman-style spinner. Returns exit code."""
+    batch = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    history = []
+    counts = {}
+    total = len(jobs)
+    concurrency = max(1, min(concurrency, 16))
+    tty = sys.stdout.isatty()
+
+    print()
+    print(th.bold("Submitting %d request(s) with %d worker(s)…"
+                  % (total, concurrency)))
+    print()
+
+    lock = threading.Lock()
+    spinner_stop = threading.Event()
+    spinner_i = [0]
+    spinner_chars = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    done_count = [0]
+    aborted = [False]
+
+    def spinner_line():
+        if not tty:
+            return ""
+        c = spinner_chars[spinner_i[0] % 10]
+        return "\r%s [%d/%d] %d in flight…  " % (
+            c, done_count[0], total,
+            total - done_count[0])
+
+    def clear_spinner():
+        if tty:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+
+    def draw_spinner():
+        if tty:
+            sys.stdout.write(spinner_line())
+            sys.stdout.flush()
+
+    def spin():
+        while not spinner_stop.wait(0.12):
+            with lock:
+                spinner_i[0] += 1
+                draw_spinner()
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+
+    def submit_one(idx, pkg, ver, arch):
+        url = build_trigger_url(release, arch, pkg, ver, ppa)
+        status, body = http_get(url, auth=auth, timeout=60)
+        outcome, detail = classify_response(status, body)
+        return idx, pkg, ver, arch, status, outcome, detail
+
+    futures = {}
+    for idx, (pkg, ver, arch) in enumerate(jobs):
+        fut = pool.submit(submit_one, idx, pkg, ver, arch)
+        futures[fut] = (idx, pkg, ver, arch)
+
+    if tty:
+        spin_thread = threading.Thread(target=spin, daemon=True)
+        spin_thread.start()
+
+    try:
+        for fut in concurrent.futures.as_completed(futures):
+            idx, pkg, ver, arch = futures[fut]
+            try:
+                result = fut.result()
+            except Exception as e:
+                status, outcome, detail = 0, "error", str(e)
+            else:
+                _, _, _, _, status, outcome, detail = result
+
+            with lock:
+                clear_spinner()
+                done_count[0] += 1
+                label = "%s/%s" % (pkg, arch)
+                if outcome == "queued":
+                    mark, rec = th.green("✔ queued"), "queued"
+                elif outcome == "already":
+                    mark, rec = th.blue("◆ %s" % detail), "already"
+                elif outcome in ("auth", "forbidden"):
+                    mark, rec = th.red("✖ %s" % detail), "failed"
+                    aborted[0] = True
+                elif outcome == "rate-limited":
+                    mark, rec = th.magenta("⚡ rate limited"), "failed"
+                    aborted[0] = True
+                else:
+                    mark, rec = th.red("✖ %s" % detail), "failed"
+                print("  [%d/%d] %-30s %s" % (idx + 1, total, label, mark))
+                history.append({
+                    "batch": batch,
+                    "ts": datetime.now(timezone.utc).isoformat(
+                        timespec="seconds"),
+                    "release": release, "ppa": ppa,
+                    "package": pkg, "version": ver, "arch": arch,
+                    "outcome": rec, "http": status,
+                })
+                counts[rec] = counts.get(rec, 0) + 1
+                if aborted[0]:
+                    spinner_stop.set()
+                    remaining = total - done_count[0]
+                    if remaining:
+                        clear_spinner()
+                        print(th.red("  aborting %d remaining request(s)"
+                                     % remaining))
+                    if outcome == "auth":
+                        sys.stdout.flush()
+                        print(AUTH_HELP, file=sys.stderr)
+                    for f in futures:
+                        f.cancel()
+                    break
+                draw_spinner()
+    finally:
+        spinner_stop.set()
+        pool.shutdown(wait=False)
+        if tty:
+            clear_spinner()
+            try:
+                spin_thread.join(timeout=2)
+            except Exception:
+                pass
+
+    history_append(history)
+    if cfg is not None and not no_save:
+        cfg.update({"release": release, "ppa": ppa,
+                     "arches": ",".join(arches or [])})
+        save_config(cfg)
+    refresh_completion_caches(release=release, ppa=ppa,
+                              packages=[(p, v) for p, v, _ in jobs])
+
+    # --- summary ----------------------------------------------------------
+    print()
+    parts = []
+    if counts.get("queued"):
+        parts.append(th.green("%d queued" % counts["queued"]))
+    if counts.get("already"):
+        parts.append(th.blue("%d already queued/running" % counts["already"]))
+    if counts.get("failed"):
+        parts.append(th.red("%d failed" % counts["failed"]))
+    print("  " + " · ".join(parts) if parts else "  nothing submitted")
+    cont = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+    print()
+    print("  status:   ppa-autopkgtest status")
+    print("  running:  %s/running" % BASE)
+    print("  results:  %s/results/%s/" % (BASE, cont))
+    print("  ppa page: %s/user/%s/ppa/%s" % (BASE, owner, ppa_name))
+    return 1 if counts.get("failed") else 0
+
+
+# --------------------------------------------------------------------------
+# retry — re-trigger failed autopkgtests
+# --------------------------------------------------------------------------
+
+RETRYABLE = {"fail", "error", "tmpfail"}
+
+
+def cmd_retry(args):
+    th = make_theme()
+    release, ppa, owner, ppa_name, packages, arches, versions = \
+        _resolve_status_args(args, th)
+
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+
+    with Spinner("Gathering results…"):
+        cells, warnings = collect_status(
+            release, ppa, packages, arches, always_running=True)
+
+    if warnings:
+        for w in warnings:
+            print(th.yellow("warning: %s" % w), file=sys.stderr)
+
+    failed = [(pkg, arch) for (pkg, arch), cell in cells.items()
+              if cell.state in RETRYABLE]
+    if not failed:
+        print(th.green("✔ no failed tests to retry"))
+        return 0
+
+    failed.sort()
+    jobs = []
+    skipped = []
+    for pkg, arch in failed:
+        ver = versions.get(pkg)
+        if ver:
+            jobs.append((pkg, ver, arch))
+        else:
+            skipped.append((pkg, arch))
+
+    print(th.bold("Retrying %d failed test(s):" % len(jobs)))
+    for pkg, arch in failed:
+        cell = cells[(pkg, arch)]
+        detail = cell.detail or ""
+        verdict = EXPORT_STATES.get(cell.state, cell.state.upper())
+        mark = th.red("✖") if cell.state == "fail" else th.magenta("⚡")
+        line = "  %s %-28s %s" % (mark, "%s/%s" % (pkg, arch), verdict)
+        if detail:
+            line += " (%s)" % detail
+        if (pkg, arch) in skipped:
+            line += th.dim("  (skipped: not in PPA)")
+        print(line)
+    if skipped:
+        print(th.dim("  %d skipped (package not found in PPA)" % len(skipped)))
+
+    if not jobs:
+        die("no retryable tests with valid versions")
+
+    print("  %d request(s) ready" % len(jobs))
+
+    if args.dry_run:
+        print()
+        for pkg, ver, arch in jobs:
+            print(build_trigger_url(release, arch, pkg, ver, ppa))
+        print(th.dim("dry run: nothing submitted"))
+        return 0
+
+    auth = load_auth()
+    if not auth[0]:
+        die("no credentials configured.\n" + AUTH_HELP)
+
+    if not args.yes:
+        if not interactive:
+            die("refusing to submit without confirmation; pass --yes")
+        try:
+            answer = input("Retry %d test(s)? [y/N] " % len(jobs)).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            die("aborted", 130)
+        if answer.lower() not in ("y", "yes"):
+            die("aborted", 130)
+
+    return _submit_jobs(jobs, release, ppa, owner, ppa_name, auth, th,
+                        concurrency=args.concurrency, cfg=load_config(),
+                        no_save=args.no_save, arches=arches)
+
+# exit codes from autopkgtest result.tar (see browse.cgi human_exitcode)
+VERDICTS = {
+    0: "pass", 2: "pass",
+    4: "fail", 6: "fail", 12: "fail", 14: "fail",
+    8: "neutral",
+    16: "tmpfail",
+    20: "error",
+    99: "denylisted",
+}
+
+STATE_STYLE = {
+    # state:      (glyph, ascii, color-name)
+    "pass": ("✔", "PASS", "green"),
+    "fail": ("✖", "FAIL", "red"),
+    "tmpfail": ("⚡", "TMPF", "magenta"),
+    "error": ("⚠", "ERR ", "red"),
+    "neutral": ("◦", "NEUT", "yellow"),
+    "denylisted": ("⊘", "DENY", "dim"),
+    "running": ("●", "RUN ", "cyan"),
+    "queued": ("◷", "Q   ", "blue"),
+    "starting": ("…", "…   ", "dim"),
+    "none": ("—", "-   ", "dim"),
+}
+
+
+class Cell:
+    __slots__ = ("state", "detail", "url", "version", "batch")
+
+    def __init__(self, state="none", detail="", url="", version=""):
+        self.state = state
+        self.detail = detail
+        self.url = url
+        self.version = version
+        self.batch = False
+
+
+def parse_index(text, release):
+    """Parse ?format=plain index → {(arch, pkg): (run_id, run_path)} latest."""
+    latest = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.endswith("result.tar"):
+            continue
+        parts = line.split("/")
+        if len(parts) < 6:
+            continue
+        rel, arch, pkg, run_id = parts[0], parts[1], parts[3], parts[4]
+        if rel != release:
+            continue
+        run_path = "/".join(parts[:-1])
+        key = (arch, pkg)
+        if key not in latest or run_id > latest[key][0]:
+            latest[key] = (run_id, run_path)
+    return latest
+
+
+def parse_result_tar(data):
+    """Extract (exitcode, duration, version) from a result.tar blob."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        def read_member(name):
+            try:
+                f = tar.extractfile(name)
+                return f.read().decode("utf-8", "replace").strip() if f else ""
+            except KeyError:
+                return ""
+        exitcode = read_member("exitcode")
+        duration = read_member("duration")
+        version = read_member("testpkg-version")
+    code = int(exitcode) if exitcode.isdigit() else -1
+    secs = int(duration) if duration.isdigit() else 0
+    if " " in version:
+        version = version.split(None, 1)[1]
+    return code, secs, version
+
+
+def result_cache_path(container, run_path):
+    digest = hashlib.sha1(run_path.encode()).hexdigest()[:16]
+    return os.path.join(RESULT_CACHE, container, digest + ".json")
+
+
+def fetch_verdict(container, run_path):
+    """Return dict(state, detail, url, version) for a completed run."""
+    cache = result_cache_path(container, run_path)
+    try:
+        with open(cache) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        pass
+    url = "%s/results/%s/%s/result.tar" % (BASE, container, run_path)
+    data = http_get_bytes(url)
+    code, secs, version = parse_result_tar(data)
+    state = VERDICTS.get(code, "error")
+    result = {
+        "state": state,
+        "detail": human_secs(secs) if secs else "",
+        "url": "%s/results/%s/%s/" % (BASE, container, run_path),
+        "version": version,
+    }
+    try:
+        _atomic_write(cache, json.dumps(result))
+    except OSError:
+        pass
+    return result
+
+
+def parse_queues(text, release, ppa, packages, arches):
+    """queues.json → {(pkg, arch): (position, total)} for our PPA."""
+    out = {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return out
+    queues = data.get("ppa", {}).get(release, {})
+    if not isinstance(queues, dict):
+        return out
+    for arch, entries in queues.items():
+        if arch not in arches or not isinstance(entries, list):
+            continue
+        total = len(entries)
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, str) or "\n" not in entry:
+                continue
+            pkg, _, payload = entry.partition("\n")
+            pkg = pkg.strip()
+            if pkg not in packages:
+                continue
+            try:
+                params = json.loads(payload)
+            except ValueError:
+                continue
+            ppas = params.get("ppas", [])
+            if ppas and ppa not in ppas:
+                continue
+            if not ppas:
+                # no ppas recorded: only trust exact version match
+                triggers = params.get("triggers", [])
+                want = "%s/" % pkg
+                if not any(t.startswith(want) for t in triggers):
+                    continue
+            if (pkg, arch) not in out:
+                out[(pkg, arch)] = (idx + 1, total)
+    return out
+
+
+RUN_BLOCK_RE = re.compile(r'<h3 id="pkg-[^"]+">.*?(?=<h3 id="pkg-|\Z)', re.S)
+RUN_ROW_RE = re.compile(r"<th>\s*([^:<]+):\s*</th>\s*<td>(.*?)</td>", re.S)
+RUN_ELAPSED_RE = re.compile(r"\((\d+)s\)")
+
+
+def parse_running(text, release, ppa, packages, arches):
+    """/running HTML → {(pkg, arch): elapsed_seconds} for our PPA."""
+    out = {}
+    for block in RUN_BLOCK_RE.findall(text):
+        fields = {}
+        for label, value in RUN_ROW_RE.findall(block):
+            fields[label.strip()] = html.unescape(
+                re.sub(r"<[^>]+>", "", value)).strip()
+        pkg = fields.get("Package", "")
+        arch = fields.get("Architecture", "")
+        if pkg not in packages or arch not in arches:
+            continue
+        if fields.get("Release") != release:
+            continue
+        if ppa not in fields.get("Ppas", ""):
+            continue
+        elapsed = 0
+        m = RUN_ELAPSED_RE.search(fields.get("Running for", ""))
+        if m:
+            elapsed = int(m.group(1))
+        out[(pkg, arch)] = elapsed
+    return out
+
+
+def collect_status(release, ppa, packages, arches,
+                   prev_running=False, always_running=False):
+    """Gather all state; return (cells, warnings).
+    cells: {(pkg, arch): Cell}
+
+    /running is a heavy page; skip fetching it when the grid looks settled
+    (no queued/starting/missing cells and nothing was running previously),
+    unless always_running is set (one-shot mode)."""
+    owner, _, ppa_name = ppa.partition("/")
+    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+    warnings = []
+    cells = {}
+
+    # 1. completed runs (index + result.tar, cached)
+    status, body = http_get("%s/results/%s/?format=plain" % (BASE, container))
+    latest = {}
+    if status == 200:
+        latest = parse_index(body, release)
+    elif status != 404:
+        warnings.append("results index: HTTP %s" % status)
+
+    def cell_key(pkg, arch):
+        return (pkg, arch)
+
+    want = [(pkg, arch) for pkg in packages for arch in arches
+            if (arch, pkg) in latest]
+    total = len(want)
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {}
+        for pkg, arch in want:
+            run_id, run_path = latest[(arch, pkg)]
+            futures[pool.submit(fetch_verdict, container, run_path)] = (pkg, arch)
+        for fut in concurrent.futures.as_completed(futures):
+            pkg, arch = futures[fut]
+            try:
+                info = fut.result()
+            except Exception as e:
+                warnings.append("result fetch failed for %s/%s: %s"
+                                % (pkg, arch, e))
+                done += 1
+                if total and sys.stderr.isatty():
+                    sys.stderr.write("\rfetching results… %d/%d" % (done, total))
+                    sys.stderr.flush()
+                continue
+            c = Cell(state=info["state"], detail=info["detail"],
+                     url=info["url"], version=info.get("version", ""))
+            cells[cell_key(pkg, arch)] = c
+            done += 1
+            if total and sys.stderr.isatty():
+                sys.stderr.write("\rfetching results… %d/%d" % (done, total))
+                sys.stderr.flush()
+    if done and total and sys.stderr.isatty():
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+    # 2. queued
+    with Spinner("fetching queue status…"):
+        status, body = http_get(BASE + "/queues.json")
+    queued = {}
+    if status == 200:
+        queued = parse_queues(body, release, ppa, set(packages), set(arches))
+    else:
+        warnings.append("queues.json: HTTP %s" % status)
+    for (pkg, arch), (pos, total) in queued.items():
+        cells[cell_key(pkg, arch)] = Cell(
+            state="queued", detail="#%d/%d" % (pos, total))
+
+    # 4. recently submitted but nowhere visible yet
+    for pkg, arch in last_batch(release, ppa):
+        if pkg in packages and arch in arches and (pkg, arch) not in cells:
+            cells[cell_key(pkg, arch)] = Cell(state="starting")
+
+    # 3. running (skip the heavy page when the grid looks settled)
+    need_running = always_running or prev_running
+    if not need_running:
+        for pkg in packages:
+            for arch in arches:
+                if cells.get((pkg, arch), Cell()).state in (
+                        "queued", "starting", "none"):
+                    need_running = True
+                    break
+            if need_running:
+                break
+    if need_running:
+        with Spinner("fetching /running…"):
+            status, body = http_get(BASE + "/running", timeout=60)
+        running = {}
+        if status == 200:
+            running = parse_running(body, release, ppa, set(packages),
+                                    set(arches))
+        else:
+            warnings.append("/running: HTTP %s" % status)
+        for (pkg, arch), elapsed in running.items():
+            cells[cell_key(pkg, arch)] = Cell(
+                state="running", detail=human_secs(elapsed))
+
+    return cells, warnings
+
+
+def render_status(th, release, ppa, packages, arches, cells,
+                  batch_cells, width):
+    lines = []
+    owner, _, ppa_name = ppa.partition("/")
+    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+
+    title = "autopkgtest · %s · ppa:%s" % (release, ppa)
+    lines.append("")
+    lines.append("  " + th.bold(title))
+    lines.append("")
+
+    pkg_w = max([len("PACKAGE")] + [len(p) for p in packages]) + 2
+    pkg_w = min(pkg_w, 30)
+
+    def cell_text(cell, with_detail=True):
+        glyph, ascii_g, color = STATE_STYLE[cell.state]
+        g = ascii_g if th.ascii else glyph
+        text = g
+        if with_detail and cell.detail:
+            text += " " + cell.detail
+        if cell.batch:
+            text = ("* " if th.ascii else "▸") + text
+        return getattr(th, color)(text)
+
+    # column widths (with detail first, shrink later if needed)
+    def col_widths(with_detail):
+        widths = []
+        for arch in arches:
+            w = len(arch.upper())
+            for pkg in packages:
+                cell = cells.get((pkg, arch))
+                if cell:
+                    w = max(w, vis_len(cell_text(cell, with_detail)))
+            widths.append(w + 2)
+        return widths
+
+    widths = col_widths(True)
+    total = pkg_w + sum(widths) + 4
+    with_detail = total <= width
+    if not with_detail:
+        widths = col_widths(False)
+
+    header = "  " + "%-*s" % (pkg_w, "PACKAGE")
+    for arch, w in zip(arches, widths):
+        header += "%-*s" % (w, arch.upper())
+    lines.append(th.dim(header))
+
+    for pkg in packages:
+        name = pkg if len(pkg) <= pkg_w - 2 else pkg[:pkg_w - 3] + "…"
+        row = "  " + "%-*s" % (pkg_w, name)
+        for arch, w in zip(arches, widths):
+            cell = cells.get((pkg, arch), Cell())
+            text = cell_text(cell, with_detail=with_detail)
+            pad = w - vis_len(text)
+            row += text + " " * max(pad, 1)
+        lines.append(row)
+    lines.append("")
+
+    # summary
+    counts = {}
+    for cell in cells.values():
+        counts[cell.state] = counts.get(cell.state, 0) + 1
+    order = ["pass", "fail", "tmpfail", "error", "running", "queued",
+             "starting", "neutral", "denylisted"]
+    parts = []
+    for state in order:
+        if not counts.get(state):
+            continue
+        glyph, ascii_g, color = STATE_STYLE[state]
+        g = ascii_g.strip() if th.ascii else glyph
+        parts.append(getattr(th, color)("%s %d %s" % (g, counts[state], state)))
+    if parts:
+        lines.append("  " + "  ".join(parts))
+    if batch_cells:
+        mark = "* = " if th.ascii else "▸ = "
+        lines.append(th.dim("  %slast trigger batch" % mark))
+    lines.append("")
+    lines.append(th.dim("  results: %s/results/%s/" % (BASE, container)))
+    lines.append(th.dim("  running: %s/running" % BASE))
+    lines.append(th.dim("  updated: %s"
+                        % datetime.now().strftime("%H:%M:%S")))
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _resolve_status_args(args, th=None):
+    """Common resolution for status/export: release, ppa, packages, arches.
+    Returns (release, ppa, owner, ppa_name, packages, arches, versions)."""
+    if th is None:
+        th = make_theme()
+    cfg = load_config()
+    release = args.release or cfg.get("release")
+    ppa = args.ppa or cfg.get("ppa")
+    if not release or not ppa:
+        die("need --release and --ppa (run a trigger first or pass flags)")
+    owner, _, ppa_name = ppa.partition("/")
+    if not owner or not ppa_name:
+        die("invalid PPA %r (expected owner/name)" % ppa)
+
+    versions = {}
+    try:
+        sources = fetch_ppa_sources(ppa, release)
+        versions = dict(sources)
+        refresh_completion_caches(release=release, ppa=ppa, packages=sources)
+    except RuntimeError as e:
+        sources = []
+        print(th.yellow("warning: %s" % e), file=sys.stderr)
+    packages = [p for p, _ in sources]
+    if args.packages:
+        packages = [p.strip() for p in args.packages.split(",") if p.strip()]
+    if not packages:
+        container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+        status, body = http_get("%s/results/%s/?format=plain" % (BASE, container))
+        if status == 200:
+            packages = sorted({pkg for (_, pkg) in parse_index(body, release)})
+    if not packages:
+        die("no packages found for ppa:%s %s" % (ppa, release))
+
+    arches = ([a.strip() for a in args.arch.split(",") if a.strip()]
+              if args.arch else
+              (cfg.get("arches") or "amd64").split(","))
+    return release, ppa, owner, ppa_name, packages, arches, versions
+
+
+def cmd_status(args):
+    th = make_theme(ascii_only=args.ascii)
+    release, ppa, owner, ppa_name, packages, arches, versions = \
+        _resolve_status_args(args, th)
+
+    batch_cells = last_batch(release, ppa)
+    width = shutil.get_terminal_size((100, 24)).columns
+    had_running = False
+
+    def render_once():
+        nonlocal had_running
+        cells, warnings = collect_status(
+            release, ppa, packages, arches,
+            prev_running=had_running,
+            always_running=not bool(args.watch))
+        had_running = any(c.state == "running" for c in cells.values())
+        for (pkg, arch), cell in cells.items():
+            cell.batch = (pkg, arch) in batch_cells
+        out = render_status(th, release, ppa, packages, arches,
+                            cells, batch_cells, width)
+        if warnings:
+            out += "\n" + "\n".join(
+                th.dim("  warning: %s" % w) for w in warnings) + "\n"
+        return cells, out
+
+    if not args.watch:
+        cells, out = render_once()
+        print(out)
+        failures = [(p, a, c) for (p, a), c in cells.items()
+                    if c.state in ("fail", "error") and c.url]
+        if failures:
+            mark = "X" if th.ascii else "✖"
+            print("  failed runs:")
+            for pkg, arch, cell in sorted(failures):
+                print("    %s %s/%s  %s" % (th.red(mark), pkg, arch, cell.url))
+            print(th.dim("  inspect: ppa-autopkgtest logs %s --arch %s --summary"
+                         % (failures[0][0], failures[0][1])))
+            print()
+        return 1 if any(c.state in ("fail", "error") for c in cells.values()) else 0
+
+    if not sys.stdout.isatty() or os.environ.get("TERM", "dumb") == "dumb":
+        die("--watch requires a terminal")
+    interval = args.watch if isinstance(args.watch, int) else 15
+    sys.stdout.write("\033[?1049h\033[?25l")  # alt screen + hide cursor
+    try:
+        while True:
+            cells, out = render_once()
+            sys.stdout.write("\033[H\033[J" + out)
+            sys.stdout.flush()
+            time.sleep(max(5, interval))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# shell completion
+# --------------------------------------------------------------------------
+
+BASH_COMPLETION = r'''# ppa-autopkgtest bash completion -- pure shell, cache-file backed (no network)
+_ppa_autopkgtest() {
+    local cur prev sub="" w i
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cache="${XDG_CACHE_HOME:-$HOME/.cache}/ppa-autopkgtest/completion"
+    local config="${XDG_CONFIG_HOME:-$HOME/.config}/ppa-autopkgtest/config"
+
+    for (( i=1; i<COMP_CWORD; i++ )); do
+        case "${COMP_WORDS[i]}" in
+            trigger|status|completion|auth|export|logs|retry) sub="${COMP_WORDS[i]}"; break;;
+        esac
+    done
+
+    _ppat_from_file() { # $1=file $2=word
+        [ -r "$cache/$1" ] || return 0
+        COMPREPLY=( $(compgen -W "$(cat "$cache/$1")" -- "$2") )
+    }
+    _ppat_comma() { # $1=file ; completes last element of a comma list
+        local base="${cur##*,}" prefix=""
+        [ "$base" != "$cur" ] && prefix="${cur%,*},"
+        [ -r "$cache/$1" ] || return 0
+        COMPREPLY=( $(compgen -P "$prefix" -W "$(cat "$cache/$1")" -- "$base") )
+    }
+
+    case "$prev" in
+        --release) _ppat_from_file releases "$cur"; return 0;;
+        --ppa)     _ppat_from_file ppas "$cur"; return 0;;
+        --arch)    _ppat_comma arches; return 0;;
+        --packages|--pkg)
+            local ppa="" release="" pkgf
+            for (( i=1; i<COMP_CWORD; i++ )); do
+                case "${COMP_WORDS[i]}" in
+                    --ppa)     ppa="${COMP_WORDS[i+1]}";;
+                    --release) release="${COMP_WORDS[i+1]}";;
+                esac
+            done
+            [ -z "$ppa" ] && [ -r "$config" ] && \
+                ppa=$(grep '^ppa=' "$config" | tail -1 | cut -d= -f2-)
+            [ -z "$release" ] && [ -r "$config" ] && \
+                release=$(grep '^release=' "$config" | tail -1 | cut -d= -f2-)
+            pkgf="packages--${ppa//\//-}--$release"
+            [ -r "$cache/$pkgf" ] || pkgf="packages"
+            _ppat_comma "$pkgf"; return 0;;
+        --watch|-w)
+            COMPREPLY=( $(compgen -W "10 15 30 60" -- "$cur") ); return 0;;
+        --format)
+            COMPREPLY=( $(compgen -W "markdown text json" -- "$cur") ); return 0;;
+    esac
+
+    if [ -z "$sub" ] && [[ "$cur" != -* ]]; then
+        COMPREPLY=( $(compgen -W "trigger status completion auth export logs retry" -- "$cur") )
+        return 0
+    fi
+    case "$sub" in
+        status)
+            COMPREPLY=( $(compgen -W "--release --ppa --arch --packages --pkg --watch --ascii -w -h --help" -- "$cur") );;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh --refresh" -- "$cur") );;
+        auth)
+            if [ "$prev" = "auth" ]; then
+                COMPREPLY=( $(compgen -W "status login clear" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--firefox --cookie --api-key --force -f -h --help" -- "$cur") )
+            fi;;
+        export)
+            COMPREPLY=( $(compgen -W "--release --ppa --arch --packages --pkg --format markdown text json -h --help" -- "$cur") );;
+        logs)
+            COMPREPLY=( $(compgen -W "--release --ppa --arch --run --summary --tail --grep --list --no-pager -h --help" -- "$cur") );;
+        retry)
+            COMPREPLY=( $(compgen -W "--release --ppa --arch --packages --pkg --dry-run --yes --no-save --concurrency -j -y -h --help" -- "$cur") );;
+        *)
+            COMPREPLY=( $(compgen -W "--release --ppa --arch --packages --pkg --dry-run --yes --no-save --delay --concurrency -j -y -h --help" -- "$cur") );;
+    esac
+    return 0
+}
+complete -F _ppa_autopkgtest ppa-autopkgtest
+'''
+
+ZSH_COMPLETION = r'''#compdef ppa-autopkgtest
+# ppa-autopkgtest zsh completion -- pure shell, cache-file backed (no network)
+_ppa-autopkgtest() {
+    local cache config sub="" i
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/ppa-autopkgtest/completion"
+    config="${XDG_CONFIG_HOME:-$HOME/.config}/ppa-autopkgtest/config"
+
+    for (( i=2; i<CURRENT; i++ )); do
+        case "${words[i]}" in
+            trigger|status|completion|auth|export|logs|retry) sub="${words[i]}"; break;;
+        esac
+    done
+
+    local prev="${words[CURRENT-1]}"
+    local -a vals
+
+    case "$prev" in
+        --release|--ppa)
+            local f="$cache/releases"
+            [[ $prev == --ppa ]] && f="$cache/ppas"
+            [[ -r $f ]] && vals=( ${(f)"$(<"$f")"} ) && compadd -- $vals
+            return;;
+        --arch)
+            [[ -r $cache/arches ]] && vals=( ${(f)"$(<"$cache/arches")"} ) \
+                && _values -s , arch $vals
+            return;;
+        --packages|--pkg)
+            local ppa="" release="" pkgf
+            local pi=${words[(i)--ppa]} ri=${words[(i)--release]}
+            (( pi < CURRENT )) && ppa="${words[pi+1]}"
+            (( ri < CURRENT )) && release="${words[ri+1]}"
+            [[ -z $ppa && -r $config ]] && \
+                ppa=$(grep '^ppa=' $config | tail -1 | cut -d= -f2-)
+            [[ -z $release && -r $config ]] && \
+                release=$(grep '^release=' $config | tail -1 | cut -d= -f2-)
+            pkgf="$cache/packages--${ppa//\//-}--$release"
+            [[ -r $pkgf ]] || pkgf="$cache/packages"
+            [[ -r $pkgf ]] && vals=( ${(f)"$(<"$pkgf")"} ) \
+                && _values -s , package $vals
+            return;;
+        --watch|-w)
+            compadd 10 15 30 60; return;;
+        --format)
+            compadd markdown text json; return;;
+    esac
+
+    if [[ -z $sub && $PREFIX != -* ]]; then
+        compadd trigger status completion auth export logs retry
+        return
+    fi
+    case "$sub" in
+        status)
+            compadd -- --release --ppa --arch --packages --pkg --watch \
+                --ascii -w -h --help;;
+        completion)
+            compadd bash zsh --refresh;;
+        auth)
+            compadd status login clear
+            compadd -- --firefox --cookie --api-key --force -f -h --help;;
+        export)
+            compadd -- --release --ppa --arch --packages --pkg --format \
+                markdown text json -h --help;;
+        logs)
+            compadd -- --release --ppa --arch --run --summary --tail \
+                --grep --list --no-pager -h --help;;
+        retry)
+            compadd -- --release --ppa --arch --packages --pkg --dry-run \
+                --yes --no-save --concurrency -j -y -h --help;;
+        *)
+            compadd -- --release --ppa --arch --packages --pkg --dry-run \
+                --yes --no-save --delay --concurrency -j -y -h --help;;
+    esac
+}
+_ppa-autopkgtest "$@"
+'''
+
+
+# --------------------------------------------------------------------------
+# export — paste-ready results for Launchpad merge proposals
+# --------------------------------------------------------------------------
+
+EXPORT_STATES = {
+    "pass": "PASS",
+    "fail": "FAIL",
+    "tmpfail": "TMPFAIL",
+    "error": "ERROR",
+    "neutral": "NEUTRAL",
+    "denylisted": "DENYLISTED",
+    "running": "RUNNING",
+    "queued": "QUEUED",
+    "starting": "STARTING",
+    "none": "—",
+}
+
+# states that have a result URL worth linking
+LINKABLE = {"pass", "fail", "tmpfail", "error", "neutral", "denylisted"}
+
+
+def _cell_verdict(cell):
+    """Uppercase verdict label + optional duration."""
+    label = EXPORT_STATES.get(cell.state, cell.state.upper())
+    if cell.detail and cell.state in LINKABLE:
+        return "%s (%s)" % (label, cell.detail)
+    if cell.detail:
+        return "%s %s" % (label, cell.detail)
+    return label
+
+
+def export_markdown(release, ppa, owner, ppa_name, packages, arches,
+                    versions, cells):
+    lines = []
+    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+    results_url = "%s/results/%s/" % (BASE, container)
+    links = []
+
+    lines.append("## Autopkgtest results")
+    lines.append("")
+    lines.append("**PPA:** `ppa:%s`  " % ppa)
+    lines.append("**Release:** %s  " % release)
+    lines.append("")
+
+    header = "| Package | Version |"
+    sep = "|---------|---------|"
+    for arch in arches:
+        header += " %s |" % arch
+        sep += "------|"
+    lines.append(header)
+    lines.append(sep)
+
+    for pkg in packages:
+        ver = versions.get(pkg, "")
+        row = "| %s | %s |" % (pkg, ver)
+        for arch in arches:
+            cell = cells.get((pkg, arch), Cell())
+            verdict = _cell_verdict(cell)
+            if cell.url and cell.state in LINKABLE:
+                links.append(cell.url)
+                ref = len(links)
+                row += " [%s][%d] |" % (verdict, ref)
+            else:
+                row += " %s |" % verdict
+        lines.append(row)
+    lines.append("")
+
+    counts = {}
+    for cell in cells.values():
+        counts[cell.state] = counts.get(cell.state, 0) + 1
+    order = ["pass", "fail", "tmpfail", "error", "running", "queued",
+             "starting", "neutral", "denylisted"]
+    parts = []
+    for state in order:
+        n = counts.get(state, 0)
+        if n:
+            parts.append("%d %s" % (n, EXPORT_STATES[state].lower()))
+    if parts:
+        lines.append("**Summary:** " + " · ".join(parts))
+    lines.append("")
+    lines.append("[Full results](%s)" % results_url)
+    lines.append("")
+
+    if links:
+        lines.append("")
+        for i, url in enumerate(links, 1):
+            lines.append("[%d]: %s" % (i, url))
+
+    return "\n".join(lines)
+
+
+def export_text(release, ppa, owner, ppa_name, packages, arches,
+                versions, cells):
+    lines = []
+    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+    results_url = "%s/results/%s/" % (BASE, container)
+    links = []
+
+    lines.append("Autopkgtest results")
+    lines.append("PPA:      ppa:%s" % ppa)
+    lines.append("Release:  %s" % release)
+    lines.append("")
+
+    pkg_w = max(len("PACKAGE"), max(len(p) for p in packages)) + 2
+    ver_w = max(len("VERSION"), max(len(versions.get(p, "")) for p in packages) if any(versions.get(p) for p in packages) else len("VERSION")) + 2
+    arch_cols = [max(len(a), 18) + 2 for a in arches]
+
+    header = "  %-*s%-*s" % (pkg_w, "PACKAGE", ver_w, "VERSION")
+    for arch, w in zip(arches, arch_cols):
+        header += "%-*s" % (w, arch.upper())
+    lines.append(header)
+
+    for pkg in packages:
+        ver = versions.get(pkg, "")
+        row = "  %-*s%-*s" % (pkg_w, pkg, ver_w, ver)
+        for arch, w in zip(arches, arch_cols):
+            cell = cells.get((pkg, arch), Cell())
+            verdict = _cell_verdict(cell)
+            text = verdict
+            if cell.url and cell.state in LINKABLE:
+                links.append(cell.url)
+                ref = len(links)
+                text = "%s [%d]" % (verdict, ref)
+            row += "%-*s" % (w, text)
+        lines.append(row)
+    lines.append("")
+
+    counts = {}
+    for cell in cells.values():
+        counts[cell.state] = counts.get(cell.state, 0) + 1
+    order = ["pass", "fail", "tmpfail", "error", "running", "queued",
+             "starting", "neutral", "denylisted"]
+    parts = []
+    for state in order:
+        n = counts.get(state, 0)
+        if n:
+            parts.append("%d %s" % (n, EXPORT_STATES[state].lower()))
+    if parts:
+        lines.append("Summary: " + " · ".join(parts))
+    lines.append("Results: %s" % results_url)
+
+    if links:
+        lines.append("")
+        for i, url in enumerate(links, 1):
+            lines.append("[%d] %s" % (i, url))
+
+    return "\n".join(lines)
+
+
+def export_json(release, ppa, owner, ppa_name, packages, arches,
+                versions, cells):
+    data = {
+        "ppa": ppa,
+        "release": release,
+        "packages": [],
+        "summary": {},
+    }
+    for pkg in packages:
+        entry = {"name": pkg, "version": versions.get(pkg, ""), "archs": {}}
+        for arch in arches:
+            cell = cells.get((pkg, arch), Cell())
+            entry["archs"][arch] = {
+                "state": cell.state,
+                "detail": cell.detail,
+                "url": cell.url or None,
+            }
+        data["packages"].append(entry)
+
+    counts = {}
+    for cell in cells.values():
+        counts[cell.state] = counts.get(cell.state, 0) + 1
+    data["summary"] = counts
+    data["results_url"] = "%s/results/autopkgtest-%s-%s-%s/" % (
+        BASE, release, owner, ppa_name)
+
+    return json.dumps(data, indent=2, sort_keys=True)
+
+
+def cmd_export(args):
+    th = make_theme()
+    release, ppa, owner, ppa_name, packages, arches, versions = \
+        _resolve_status_args(args, th)
+
+    with Spinner("Gathering results…"):
+        cells, warnings = collect_status(
+            release, ppa, packages, arches, always_running=True)
+
+    if warnings:
+        for w in warnings:
+            print(th.yellow("warning: %s" % w), file=sys.stderr)
+
+    if args.format == "json":
+        print(export_json(release, ppa, owner, ppa_name, packages, arches,
+                          versions, cells))
+    elif args.format == "text":
+        print(export_text(release, ppa, owner, ppa_name, packages, arches,
+                          versions, cells))
+    else:
+        print(export_markdown(release, ppa, owner, ppa_name, packages, arches,
+                              versions, cells))
+
+    return 1 if any(c.state in ("fail", "error") for c in cells.values()) else 0
+
+
+# --------------------------------------------------------------------------
+# logs — inspect autopkgtest result logs
+# --------------------------------------------------------------------------
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+SECTION_RE = re.compile(r"^\s*\d+s autopkgtest \[[\d:]+\]: @+ ([\w .+-]+)$")
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+
+def parse_log_sections(text):
+    """Extract section names (test bed setup, apt-source X, summary, ...)."""
+    sections = []
+    for line in text.splitlines():
+        m = SECTION_RE.match(line)
+        if m:
+            sections.append(m.group(1).strip())
+    return sections
+
+
+def parse_log_summary(text):
+    """Extract the summary block at the end of a log.
+
+    Returns [(test_name, result, detail), ...] or [] if not found."""
+    lines = text.splitlines()
+    idx = None
+    for i in range(len(lines) - 1, -1, -1):
+        if re.search(r"@+\s+summary", lines[i]):
+            idx = i
+            break
+    if idx is None:
+        return []
+    results = []
+    for line in lines[idx + 1:]:
+        line = line.strip()
+        if not line:
+            continue
+        # strip leading timestamp: "594s boot    FAIL ..."
+        line = re.sub(r"^\d+s\s+", "", line)
+        # format: "test_name    PASS/FAIL    detail..."
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[1] in ("PASS", "FAIL", "SKIP",
+                                            "FLAKY", "TIMEOUT"):
+            name = parts[0]
+            result = parts[1]
+            detail = parts[2] if len(parts) > 2 else ""
+            results.append((name, result, detail))
+    return results
+
+
+def human_run_id(run_id):
+    """'20260904_125816_5c596@' -> 'Sep 4 12:58'."""
+    m = re.match(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})", run_id)
+    if not m:
+        return run_id
+    y, mo, d, h, mi = m.groups()
+    months = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    return "%s %s %s:%02s" % (months[int(mo)], int(d), h, mi)
+
+
+def cmd_logs(args):
+    th = make_theme()
+    cfg = load_config()
+    release = args.release or cfg.get("release")
+    ppa = args.ppa or cfg.get("ppa")
+    if not release or not ppa:
+        die("need --release and --ppa (run a trigger first or pass flags)")
+    owner, _, ppa_name = ppa.partition("/")
+    if not owner or not ppa_name:
+        die("invalid PPA %r (expected owner/name)" % ppa)
+    pkg = args.package
+
+    arches = ([a.strip() for a in args.arch.split(",") if a.strip()]
+              if args.arch else
+              (cfg.get("arches") or "amd64").split(","))
+    arch = arches[0] if arches else "amd64"
+
+    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
+
+    # --- list mode: all runs with verdicts ---------------------------------
+    if args.list:
+        status, body = http_get("%s/results/%s/?format=plain" % (BASE, container))
+        if status != 200:
+            die("failed to fetch results index (HTTP %s)" % status)
+        all_runs = []
+        for line in body.splitlines():
+            line = line.strip()
+            if not line.endswith("result.tar"):
+                continue
+            parts = line.split("/")
+            if len(parts) < 6:
+                continue
+            if parts[0] == release and parts[1] == arch and parts[3] == pkg:
+                all_runs.append((parts[4], "/".join(parts[:-1])))
+        all_runs.sort(key=lambda x: x[0], reverse=True)
+
+        if not all_runs:
+            die("no runs found for %s/%s on %s" % (pkg, arch, release))
+
+        print(th.bold("%s/%s — all runs (%d)" % (pkg, arch, len(all_runs))))
+        print()
+        print("  %-28s %-14s %-10s %s" % ("RUN ID", "DATE", "VERDICT", "DURATION"))
+        for run_id, run_path in all_runs:
+            info = fetch_verdict(container, run_path)
+            label = EXPORT_STATES.get(info["state"], info["state"].upper())
+            dur = info["detail"] or "—"
+            print("  %-28s %-14s %-10s %s" % (
+                run_id, human_run_id(run_id), label, dur))
+        print()
+        print(th.dim("  inspect: ppa-autopkgtest logs %s --run <ID>" % pkg))
+        return 0
+
+    # --- resolve specific run ----------------------------------------------
+    status, body = http_get("%s/results/%s/?format=plain" % (BASE, container))
+    if status != 200:
+        die("failed to fetch results index (HTTP %s)" % status)
+    latest = parse_index(body, release)
+
+    if args.run:
+        # substring match on run IDs
+        all_runs = []
+        for line in body.splitlines():
+            line = line.strip()
+            if not line.endswith("result.tar"):
+                continue
+            parts = line.split("/")
+            if len(parts) < 6:
+                continue
+            if parts[0] == release and parts[1] == arch and parts[3] == pkg:
+                all_runs.append((parts[4], "/".join(parts[:-1])))
+        all_runs.sort(key=lambda x: x[0], reverse=True)
+        matches = [r for r in all_runs if args.run in r[0]]
+        if not matches:
+            die("no run matching %r for %s/%s" % (args.run, pkg, arch))
+        run_id, run_path = matches[0]
+    else:
+        if (arch, pkg) not in latest:
+            die("no runs found for %s/%s on %s" % (pkg, arch, release))
+        run_id, run_path = latest[(arch, pkg)]
+
+    # --- metadata from cached verdict --------------------------------------
+    info = fetch_verdict(container, run_path)
+    verdict = EXPORT_STATES.get(info["state"], info["state"].upper())
+    duration = info["detail"] or "—"
+    version = info.get("version", "")
+    meta = "%s/%s — %s (%s)" % (pkg, arch, verdict, duration)
+    extras = []
+    if version:
+        extras.append("version: %s" % version)
+    extras.append("run: %s" % run_id)
+    meta += "\n  " + "  ".join(extras)
+
+    # --- fetch log.gz ------------------------------------------------------
+    log_url = "%s/results/%s/%s/log.gz" % (BASE, container, run_path)
+    try:
+        raw = http_get_bytes(log_url, timeout=30)
+    except Exception as e:
+        die("failed to fetch log: %s" % e)
+    # http_get_bytes may have already decompressed the transport layer;
+    # the .gz file might arrive as plain text or as a gzip blob
+    try:
+        log_text = gzip.decompress(raw).decode("utf-8", "replace")
+    except gzip.BadGzipFile:
+        log_text = raw.decode("utf-8", "replace")
+    plain_text = strip_ansi(log_text)
+
+    # --- summary mode ------------------------------------------------------
+    if args.summary:
+        print(th.bold(meta))
+        print()
+        sections = parse_log_sections(log_text)
+        if sections:
+            print("  Timeline:")
+            for s in sections:
+                print("    %s" % s)
+            print()
+        results = parse_log_summary(log_text)
+        if results:
+            print("  Results:")
+            for name, result, detail in results:
+                if result == "PASS":
+                    mark = th.green("PASS")
+                elif result == "FAIL":
+                    mark = th.red("FAIL")
+                else:
+                    mark = th.yellow(result)
+                print("    %-24s %s  %s" % (name, mark, detail))
+        else:
+            print(th.dim("  (no summary block found in log)"))
+        print()
+        print(th.dim("  full log: %s" % log_url))
+        return 0
+
+    # --- tail mode ---------------------------------------------------------
+    if args.tail is not None:
+        lines = plain_text.splitlines()
+        n = args.tail
+        if n > 0:
+            lines = lines[-n:]
+        print(th.bold(meta))
+        print()
+        for l in lines:
+            print(l)
+        return 0
+
+    # --- grep mode ---------------------------------------------------------
+    if args.grep:
+        pattern = re.compile(args.grep)
+        print(th.bold(meta))
+        print()
+        for l in plain_text.splitlines():
+            if pattern.search(l):
+                print(l)
+        return 0
+
+    # --- full log (pager or stdout) ----------------------------------------
+    use_pager = (sys.stdout.isatty() and not args.no_pager)
+    if use_pager:
+        header = th.bold(meta) + "\n\n"
+        pager = os.environ.get("PAGER", "less -R")
+        proc = subprocess.Popen(
+            pager.split() if " " in pager else [pager],
+            stdin=subprocess.PIPE, text=True)
+        proc.communicate(header + log_text)
+        return proc.returncode
+    else:
+        print(th.bold(meta))
+        print()
+        print(plain_text)
+        return 0
+
+
+def cmd_completion(args):
+    if args.refresh:
+        cfg = load_config()
+        release = cfg.get("release")
+        ppa = cfg.get("ppa")
+        packages = None
+        if release and ppa:
+            try:
+                packages = fetch_ppa_sources(ppa, release)
+            except RuntimeError as e:
+                print("warning: %s" % e, file=sys.stderr)
+        refresh_completion_caches(release=release, ppa=ppa, packages=packages)
+        print("completion caches refreshed in %s" % COMPL_CACHE)
+        return 0
+    if args.shell == "bash":
+        sys.stdout.write(BASH_COMPLETION)
+    else:
+        sys.stdout.write(ZSH_COMPLETION)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+EPILOG = """\
+examples:
+  ppa-autopkgtest                          # interactive trigger (fzf checklist)
+  ppa-autopkgtest --release stonking --ppa bamf0/my-ppa
+  ppa-autopkgtest --packages casper,zfs-linux --arch amd64 --yes
+  ppa-autopkgtest --dry-run                # print request URLs only
+  ppa-autopkgtest status                   # status dashboard
+  ppa-autopkgtest status --watch 20        # live dashboard, 20s refresh
+  ppa-autopkgtest export                   # Markdown table for LP merge comments
+  ppa-autopkgtest export --format json     # machine-readable JSON
+  ppa-autopkgtest logs casper              # full log in pager
+  ppa-autopkgtest logs casper --summary    # verdicts + timeline only
+  ppa-autopkgtest logs casper --tail 50    # last 50 lines
+  ppa-autopkgtest logs casper --list       # all runs with verdicts
+  ppa-autopkgtest retry                    # retry all failed tests
+  ppa-autopkgtest retry --dry-run          # show what would be retried
+
+authentication (the server requires SSO; anonymous requests get 403):
+  ppa-autopkgtest auth login               # interactive wizard (Firefox import / paste / API key)
+  ppa-autopkgtest auth                     # probe & show current identity
+  ppa-autopkgtest auth login --firefox     # auto-import the session cookie from Firefox
+
+shell completion (blazing fast, cache-backed):
+  echo 'source <(ppa-autopkgtest completion bash)' >> ~/.bashrc
+  echo 'source <(ppa-autopkgtest completion zsh)' >> ~/.zshrc
+  refresh package/release/ppa completion data: ppa-autopkgtest completion --refresh
+
+auth: see %s
+""" % AUTH_FILE
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(
+        prog="ppa-autopkgtest",
+        description="Trigger and watch autopkgtests for a Launchpad PPA.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version",
+                        version="%(prog)s " + __version__)
+    sub = parser.add_subparsers(dest="command")
+
+    def common(p):
+        p.add_argument("--release", help="Ubuntu series (e.g. stonking)")
+        p.add_argument("--ppa", help="PPA spec owner/name")
+        p.add_argument("--arch", help="comma-separated architectures")
+        p.add_argument("--packages", "--pkg",
+                       help="comma-separated packages, optionally name=version")
+
+    t = sub.add_parser("trigger", help="trigger tests (default command)",
+                       epilog=EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    common(t)
+    t.add_argument("--dry-run", action="store_true",
+                   help="print request URLs, submit nothing")
+    t.add_argument("-y", "--yes", action="store_true",
+                   help="submit without interactive confirmation")
+    t.add_argument("--no-save", action="store_true",
+                   help="do not save release/ppa/arches as defaults")
+    t.add_argument("--delay", type=float, default=1.5,
+                   help="seconds between submissions in serial mode (default: 1.5)")
+    t.add_argument("-j", "--concurrency", type=int, default=4,
+                   help="parallel submission workers (default: 4, max 16)")
+
+    s = sub.add_parser("status", help="status dashboard",
+                       epilog=EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    common(s)
+    s.add_argument("-w", "--watch", nargs="?", const=15, type=int,
+                   metavar="SECONDS",
+                   help="live dashboard, refresh every SECONDS (default: 15)")
+    s.add_argument("--ascii", action="store_true",
+                   help="ASCII output, no unicode glyphs")
+
+    c = sub.add_parser("completion", help="shell completion scripts",
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    c.add_argument("shell", nargs="?", choices=["bash", "zsh"], default="bash")
+    c.add_argument("--refresh", action="store_true",
+                   help="refresh completion caches (releases, PPAs, packages)")
+
+    e = sub.add_parser("export", help="export results for Launchpad MP comments",
+                       epilog=EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    common(e)
+    e.add_argument("--format", choices=["markdown", "text", "json"],
+                   default="markdown",
+                   help="output format (default: markdown)")
+
+    l = sub.add_parser("logs", help="inspect autopkgtest result logs",
+                       epilog=EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    l.add_argument("package", help="source package name")
+    l.add_argument("--release", help="Ubuntu series (e.g. stonking)")
+    l.add_argument("--ppa", help="PPA spec owner/name")
+    l.add_argument("--arch", help="architecture (default: first saved arch or amd64)")
+    l.add_argument("--run", metavar="ID",
+                   help="specific run (substring match on run ID)")
+    l.add_argument("--summary", action="store_true",
+                   help="show section timeline + test verdicts only")
+    l.add_argument("--tail", type=int, metavar="N",
+                   help="show last N lines of the log")
+    l.add_argument("--grep", metavar="PATTERN",
+                   help="show only lines matching the regex pattern")
+    l.add_argument("--list", action="store_true",
+                   help="list all runs with verdicts")
+    l.add_argument("--no-pager", action="store_true",
+                   help="print log to stdout instead of $PAGER")
+
+    a = sub.add_parser("auth", help="manage authentication (login/status/clear)",
+                       epilog=EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    a_sub = a.add_subparsers(dest="action")
+    a_sub.add_parser("status", help="probe & show current identity (default)")
+    a_login = a_sub.add_parser("login", help="set up credentials (wizard)")
+    a_login.add_argument("--firefox", action="store_true",
+                         help="import the session cookie from Firefox")
+    a_login.add_argument("--cookie", metavar="VALUE",
+                         help="paste a session cookie (use '-' to read stdin)")
+    a_login.add_argument("--api-key", metavar="USER:KEY",
+                         help="use an API key issued by Ubuntu Release Management")
+    a_login.add_argument("-f", "--force", action="store_true",
+                         help="replace existing valid credentials")
+    a_sub.add_parser("clear", help="remove stored credentials")
+
+    r = sub.add_parser("retry", help="retry all failed autopkgtests",
+                       epilog=EPILOG,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    common(r)
+    r.add_argument("--dry-run", action="store_true",
+                   help="show what would be retried, submit nothing")
+    r.add_argument("-y", "--yes", action="store_true",
+                   help="retry without confirmation")
+    r.add_argument("--no-save", action="store_true",
+                   help="do not save release/ppa/arches as defaults")
+    r.add_argument("-j", "--concurrency", type=int, default=4,
+                   help="parallel submission workers (default: 4, max 16)")
+
+    known = {"trigger", "status", "completion", "auth", "export", "logs",
+             "retry"}
+    if not argv or (argv[0] not in known
+                    and argv[0] not in ("-h", "--help", "--version")):
+        argv = ["trigger"] + argv
+    args = parser.parse_args(argv)
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "completion":
+        return cmd_completion(args)
+    if args.command == "auth":
+        if not args.action:
+            args.action = "status"
+        return cmd_auth(args)
+    if args.command == "export":
+        return cmd_export(args)
+    if args.command == "logs":
+        return cmd_logs(args)
+    if args.command == "retry":
+        return cmd_retry(args)
+    return cmd_trigger(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
