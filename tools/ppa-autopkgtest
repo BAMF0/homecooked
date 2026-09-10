@@ -1392,12 +1392,22 @@ def result_cache_path(container, run_path):
     return os.path.join(RESULT_CACHE, container, digest + ".json")
 
 
+def result_log_url(container, run_path):
+    """Direct link to a run's log. Run directories themselves are plain
+    object-store prefixes and 404 with NoSuchKey; log.gz always exists."""
+    return "%s/results/%s/%s/log.gz" % (BASE, container, run_path)
+
+
 def fetch_verdict(container, run_path):
     """Return dict(state, detail, url, version) for a completed run."""
     cache = result_cache_path(container, run_path)
     try:
         with open(cache) as f:
-            return json.load(f)
+            result = json.load(f)
+        # always refresh the URL: older cache entries hold run-directory
+        # links that 404 with NoSuchKey
+        result["url"] = result_log_url(container, run_path)
+        return result
     except (OSError, ValueError):
         pass
     url = "%s/results/%s/%s/result.tar" % (BASE, container, run_path)
@@ -1407,7 +1417,7 @@ def fetch_verdict(container, run_path):
     result = {
         "state": state,
         "detail": human_secs(secs) if secs else "",
-        "url": "%s/results/%s/%s/" % (BASE, container, run_path),
+        "url": result_log_url(container, run_path),
         "version": version,
     }
     try:
@@ -2287,7 +2297,7 @@ def cmd_logs(args):
     meta += "\n  " + "  ".join(extras)
 
     # --- fetch log.gz ------------------------------------------------------
-    log_url = "%s/results/%s/%s/log.gz" % (BASE, container, run_path)
+    log_url = result_log_url(container, run_path)
     try:
         raw = http_get_bytes(log_url, timeout=30)
     except Exception as e:

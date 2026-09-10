@@ -48,6 +48,29 @@ check("parse_result_tar version", version == "26.10.0", version)
 check("verdict mapping 4 -> fail", m.VERDICTS[code] == "fail")
 check("human_secs", m.human_secs(397) == "6m37s")
 
+# --- fetch_verdict: URLs point at log.gz, stale caches self-heal ------------
+import tempfile
+_tmp_cache = tempfile.mkdtemp()
+m.RESULT_CACHE = _tmp_cache
+run_path = "stonking/amd64/c/casper/20260903_143723_2f152@"
+log_url = m.result_log_url("autopkgtest-stonking-bamf0-foo", run_path)
+check("result_log_url ends in log.gz", log_url.endswith("/log.gz"), log_url)
+check("result_log_url layout", log_url ==
+      "https://autopkgtest.ubuntu.com/results/autopkgtest-stonking-bamf0-foo/"
+      "stonking/amd64/c/casper/20260903_143723_2f152@/log.gz", log_url)
+# seed a stale cache entry with an old-style run-directory URL
+cache_file = m.result_cache_path("autopkgtest-stonking-bamf0-foo", run_path)
+os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+with open(cache_file, "w") as f:
+    json.dump({"state": "fail", "detail": "6m37s",
+               "url": "https://autopkgtest.ubuntu.com/results/"
+                      "autopkgtest-stonking-bamf0-foo/%s/" % run_path,
+               "version": "26.10.0"}, f)
+info = m.fetch_verdict("autopkgtest-stonking-bamf0-foo", run_path)
+check("stale cache URL rewritten to log.gz", info["url"] == log_url,
+      info["url"])
+check("stale cache state preserved", info["state"] == "fail", info)
+
 # --- parse_queues ------------------------------------------------------------
 synthetic = json.dumps({
     "ppa": {"stonking": {"amd64": [

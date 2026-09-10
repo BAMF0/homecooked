@@ -159,11 +159,11 @@ Markdown output uses reference-style links to keep the table clean:
 [Full results](https://autopkgtest.ubuntu.com/results/autopkgtest-stonking-…/)
 
 
-[1]: https://autopkgtest.ubuntu.com/results/…/casper/20260903_143723_2f152@/
-[2]: https://autopkgtest.ubuntu.com/results/…/tomb/20260904_124415_c6189@/
+[1]: https://autopkgtest.ubuntu.com/results/…/casper/20260903_143723_2f152@/log.gz
+[2]: https://autopkgtest.ubuntu.com/results/…/tomb/20260904_124415_c6189@/log.gz
 ```
 
-Each completed run links to its specific result page. Queued/running cells show plain text (nothing to link to yet).
+Each completed run links directly to its `log.gz`. Run *directory* URLs (`…/20260903_143723_2f152@/`) are plain object-store prefixes that 404 with `NoSuchKey`, so the tool links straight to the log. Queued/running cells show plain text (nothing to link to yet).
 
 ## Inspecting logs
 
@@ -196,7 +196,7 @@ casper/amd64 — FAIL (10m00s)
   Results:
     boot                     FAIL  non-zero exit status 1
 
-  full log: https://autopkgtest.ubuntu.com/results/…
+  full log: https://autopkgtest.ubuntu.com/results/…/casper/20260904_125816_5c596@/log.gz
 ```
 
 ### `--list` view
