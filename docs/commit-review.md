@@ -37,18 +37,20 @@ base: origin/main (auto-detected) · reviewing origin/main..HEAD — 9 commits
 ## The checklist
 
 ```
-· 3/9 reviewed · main..HEAD · space toggle · ^n note · ^e editor · ^o pager · ^w wrap · esc done
+ 3/9 reviewed · main..HEAD · checks 7+ 1? 1!
+ space toggle · ^n note · ^e edit · ^o page · ^r checks · ^f zoom · esc done
   ✔ a1b2c3d fix typo in foo
   ✔ e4f5g6h refactor bar                                  ✎ drops py2 path
 > ○ i7j8k9l add baz feature
 ```
 
-- **Preview pane** — `git show --stat --patch` of the highlighted commit, with your saved note as a banner on top
+- **Preview pane** — the highlighted commit's diff, with your saved note and any failing per-commit checks as a banner on top. Rendered through `delta` when that's your configured git pager
 - **SPACE / ENTER** — toggle reviewed
 - **CTRL-N** — one-line note, prefilled with the existing note for editing; empty clears it
 - **CTRL-E** — edit the note in `$EDITOR` (multi-line notes)
-- **CTRL-O** — open the full diff in `$PAGER`
+- **CTRL-O** — page the full diff; git pages it itself, so your `core.pager`/`GIT_PAGER` (delta, less, …) applies
 - **CTRL-R** — page the pre-review checks report
+- **CTRL-F** — zoom the preview: cycles bottom 55% → full-screen 95% → side-by-side 60%
 - **CTRL-W** — toggle preview line wrap · **CTRL-U/D** — scroll preview · typing filters the list
 - **ESC** — done; prints a summary and how to resume
 

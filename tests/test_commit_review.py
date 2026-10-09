@@ -16,6 +16,8 @@ import tempfile
 TMP = tempfile.mkdtemp(prefix="commit-review-test-")
 os.environ["XDG_STATE_HOME"] = os.path.join(TMP, "state")
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "config")
+# isolate from the user's global gitconfig (core.pager, commit.gpgsign, ...)
+os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
 
 TOOL_PATH = os.path.join(os.path.dirname(__file__), "..", "tools",
                          "commit-review")
@@ -171,7 +173,8 @@ m.set_note(sess, commits[1]["sha"], "check the off-by-one\nsecond line")
 listing = m.render_list(sess)
 lines = listing.splitlines()
 check("status line first", "2/3 reviewed" in lines[0], lines[0])
-check("status line has help", "space toggle" in lines[0])
+check("help line second", "space toggle" in lines[1] and "^f zoom" in lines[1],
+      lines[1])
 c1 = next(l for l in lines if l.startswith(commits[0]["sha"]))
 c2 = next(l for l in lines if l.startswith(commits[1]["sha"]))
 c3 = next(l for l in lines if l.startswith(commits[2]["sha"]))
@@ -497,6 +500,22 @@ check("hook env carries subject",
       any("fix the thing" in r["message"]
           for r in hpayload["commit"].get(good_commit, [])
           if r["id"] == "hook:10-peek"))
+
+# --- pager / diff formatting ----------------------------------------------------
+os.environ.pop("GIT_PAGER", None)
+check("no core.pager -> raw preview", m.diff_formatter(REPO) is None)
+git(REPO, "config", "core.pager", "delta")
+check("core.pager=delta -> delta formatter",
+      m.diff_formatter(REPO) == "delta --paging=never"
+      or not m.shutil.which("delta"))
+git(REPO, "config", "core.pager", "less -R")
+check("core.pager=less -> raw preview", m.diff_formatter(REPO) is None)
+git(REPO, "config", "--unset", "core.pager")
+os.environ["GIT_PAGER"] = "delta"
+check("GIT_PAGER respected",
+      m.diff_formatter(REPO) == "delta --paging=never"
+      or not m.shutil.which("delta"))
+os.environ.pop("GIT_PAGER")
 
 print("\n%d failures" % len(failures) if failures else "\nALL PASS")
 sys.exit(1 if failures else 0)

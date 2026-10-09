@@ -468,6 +468,22 @@ def git_show_file(repo, sha, path):
     return proc.stdout if proc.returncode == 0 else None
 
 
+def configured_git_pager(repo):
+    """The pager git itself would use: $GIT_PAGER, then core.pager."""
+    if os.environ.get("GIT_PAGER"):
+        return os.environ["GIT_PAGER"]
+    return git(repo, "config", "--get", "core.pager", check=False).strip()
+
+
+def diff_formatter(repo):
+    """If the user's git pager is delta, preview diffs go through it."""
+    pager = configured_git_pager(repo)
+    if pager and os.path.basename(pager.split()[0]) == "delta" \
+            and shutil.which("delta"):
+        return "delta --paging=never"
+    return None
+
+
 def git_files_at(repo, sha, prefix):
     out = git(repo, "ls-tree", "-r", "--name-only", sha, "--", prefix,
               check=False)
@@ -1006,8 +1022,8 @@ def render_report(sess):
 # rendering (fzf list, preview, status, export)
 # ------------------------------------------------------------------------------
 
-HELP_LINE = ("space toggle · ^n note · ^e editor · ^o pager · ^r report · "
-             "^w wrap · esc done")
+HELP_LINE = ("space toggle · ^n note · ^e edit · ^o page · ^r checks · "
+             "^f zoom · esc done")
 
 
 def status_line(sess):
@@ -1025,10 +1041,14 @@ def status_line(sess):
             bits.append(A_RED + "%d!" % counts["!"] + A_RESET)
         if bits:
             seg = " · checks " + " ".join(bits)
-    return ("%s %s%d/%d reviewed%s · %s%s%s%s · %s%s%s"
+    return ("%s %s%d/%d reviewed%s · %s%s%s%s"
             % ("·", A_BOLD, done, total, A_RESET,
-               A_CYAN, sess["range_display"], A_RESET, seg,
-               A_DIM, HELP_LINE, A_RESET))
+               A_CYAN, sess["range_display"], A_RESET, seg))
+
+
+def help_line():
+    # leading "·" is the dummy first field hidden by fzf's --with-nth=2..
+    return "· %s%s%s" % (A_DIM, HELP_LINE, A_RESET)
 
 
 def list_line(sess, commit):
@@ -1060,7 +1080,7 @@ def list_line(sess, commit):
 
 
 def render_list(sess):
-    lines = [status_line(sess)]
+    lines = [status_line(sess), help_line()]
     lines.extend(list_line(sess, c) for c in sess["commits"])
     return "\n".join(lines) + "\n"
 
@@ -1082,11 +1102,20 @@ def render_preview(sess, sha):
         col = sym_colors.get(r["symbol"], A_DIM)
         out.append("%s⚠ %s %s%s" % (col, r["symbol"], r["message"], A_RESET))
     out.append(A_DIM + "─" * 40 + A_RESET)
-    try:
-        diff = git(sess["repo"], "show", "--color=always", "--stat",
-                   "--patch", sha)
-    except GitError as exc:
-        diff = "(commit no longer available: %s)" % exc
+    formatter = diff_formatter(sess["repo"])
+    if formatter:
+        proc = subprocess.run(
+            "git -C %s show --color=always --stat --patch %s | %s" % (
+                shlex.quote(sess["repo"]), shlex.quote(sha), formatter),
+            shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace")
+        diff = proc.stdout
+    else:
+        try:
+            diff = git(sess["repo"], "show", "--color=always", "--stat",
+                       "--patch", sha)
+        except GitError as exc:
+            diff = "(commit no longer available: %s)" % exc
     if len(diff) > 500_000:
         diff = diff[:500_000] + "\n… (diff truncated)"
     out.append(diff.rstrip("\n"))
@@ -1322,10 +1351,9 @@ def cmd__note_editor(path, sha):
 
 def cmd__page(path, sha):
     sess = load_session(path)
-    pager = os.environ.get("PAGER") or "less -R"
-    cmd = "git -C %s show --color=always %s | %s" % (
-        shlex.quote(sess["repo"]), shlex.quote(sha), pager)
-    subprocess.run(cmd, shell=True)
+    # no pipe: git pages itself, honoring GIT_PAGER/core.pager (e.g. delta)
+    subprocess.run(["git", "-C", sess["repo"], "show", "--color=always",
+                    sha])
 
 
 def cmd__page_report(path):
@@ -1372,6 +1400,9 @@ def run_checklist(sess, path):
         % (me, sf, reload),
         "ctrl-o:execute(%s _page %s {1})" % (me, sf),
         "ctrl-r:execute(%s _page_report %s)" % (me, sf),
+        # zoom: cycle preview between default, near-fullscreen, side-by-side
+        "ctrl-f:change-preview-window(down,95%,wrap|right,60%,wrap|"
+        "down,55%,wrap)",
         "ctrl-w:toggle-preview-wrap",
         "ctrl-u:preview-half-page-up",
         "ctrl-d:preview-half-page-down",
@@ -1381,11 +1412,11 @@ def run_checklist(sess, path):
         "--ansi",
         "--no-sort",
         "--layout=reverse",  # prompt on top, oldest commit first, down = next
-        "--header-lines=1",
+        "--header-lines=2",  # status line + keybind help
         "--with-nth=2..",
         "--prompt=review> ",
         "--preview=%s _show %s {1}" % (me, sf),
-        "--preview-window=right,60%,wrap",
+        "--preview-window=down,55%,wrap",
     ] + ["--bind=%s" % b for b in binds]
 
     proc = subprocess.run(cmd, input=render_list(sess),
