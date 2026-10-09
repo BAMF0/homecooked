@@ -1,0 +1,1834 @@
+#!/usr/bin/env python3
+# ------------------------------------------------------------------------------
+# commit-review: interactive per-commit review checklist for merge proposals
+#
+# Review a commit range (usually target-branch..feature-branch) one commit at a
+# time: an fzf checklist with the diff in the preview pane, SPACE to mark a
+# commit reviewed, CTRL-N for a one-line note, CTRL-E for a note in $EDITOR.
+# Sessions persist under ~/.local/state/commit-review/ so you can resume any
+# time; `export` renders a paste-ready markdown checklist for MP comments.
+#
+# Pre-review checks (run automatically, CTRL-R in the checklist / the `check`
+# subcommand to view): a deterministic subset of the Ubuntu MP review
+# essentials — changelog stanza/version/codename/bug-refs, update-maintainer,
+# patch series + DEP-3 headers, git-ubuntu logical tags — plus your own hook
+# scripts from ~/.config/commit-review/hooks.d/{range,commit}/.
+#
+# Usage:
+#   commit-review main..HEAD      start/resume a session for a range
+#   commit-review main            shorthand for main..HEAD
+#   commit-review main...HEAD     three-dot: reviews $(merge-base main HEAD)..HEAD
+#   commit-review                 resume latest session, else auto-detect base
+#   commit-review --pick          pick the base branch interactively
+#   commit-review list            show sessions for this repo
+#   commit-review export          markdown checklist + notes (for MP comments)
+#
+# State: ~/.local/state/commit-review/*.json   Config: ~/.config/commit-review/
+# ------------------------------------------------------------------------------
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+__version__ = "0.1.0"
+
+XDG_STATE = os.environ.get("XDG_STATE_HOME",
+                           os.path.expanduser("~/.local/state"))
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME",
+                            os.path.expanduser("~/.config"))
+STATE_DIR = os.path.join(XDG_STATE, "commit-review")
+CONFIG_FILE = os.path.join(XDG_CONFIG, "commit-review", "config")
+
+PRIMARY_BRANCHES = ["main", "master"]
+
+# ANSI -------------------------------------------------------------------------
+if sys.stdout.isatty() or os.environ.get("COMMIT_REVIEW_FORCE_COLOR"):
+    GREEN = "\033[32m"
+    RED = "\033[31m"
+    YELLOW = "\033[33m"
+    CYAN = "\033[36m"
+    DIM = "\033[2m"
+    BOLD = "\033[1m"
+    RESET = "\033[0m"
+else:
+    GREEN = RED = YELLOW = CYAN = DIM = BOLD = RESET = ""
+
+# In fzf's --ansi world we always want the codes.
+A_GREEN = "\033[32m"
+A_RED = "\033[31m"
+A_YELLOW = "\033[33m"
+A_CYAN = "\033[36m"
+A_DIM = "\033[2m"
+A_BOLD = "\033[1m"
+A_RESET = "\033[0m"
+
+
+class GitError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------------------
+# small helpers
+# ------------------------------------------------------------------------------
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def human_age(iso):
+    try:
+        then = datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+        secs = (datetime.now(timezone.utc) - then).total_seconds()
+    except (ValueError, TypeError):
+        return "?"
+    if secs < 90:
+        return "%ds ago" % secs
+    if secs < 5400:
+        return "%dm ago" % (secs // 60)
+    if secs < 129600:
+        return "%dh ago" % (secs // 3600)
+    return "%dd ago" % (secs // 86400)
+
+
+def die(msg, code=2):
+    print("commit-review: %s" % msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def git(repo, *args, check=True):
+    """Run git in repo, return stdout (text). Raises GitError on failure."""
+    proc = subprocess.run(
+        ["git", "-C", repo] + list(args),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", errors="replace")
+    if check and proc.returncode != 0:
+        raise GitError(proc.stderr.strip() or "git %s failed" % args[0])
+    return proc.stdout
+
+
+def repo_root(cwd=None):
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        die("git not found in PATH")
+    if proc.returncode != 0:
+        die("not inside a git repository")
+    return proc.stdout.strip()
+
+
+# ------------------------------------------------------------------------------
+# range parsing & commit listing
+# ------------------------------------------------------------------------------
+
+def resolve_sha(repo, rev):
+    out = git(repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}",
+              check=False)
+    return out.strip() or None
+
+
+def merge_base(repo, a, b):
+    out = git(repo, "merge-base", a, b, check=False).strip()
+    return out or None
+
+
+def parse_range(repo, spec):
+    """Parse a range spec into (base_rev, head_rev, base_sha, head_sha).
+
+    Accepts A..B, A...B (merge-base semantics), A.. (head=HEAD), or a bare
+    revision A meaning A..HEAD.
+    """
+    spec = spec.strip()
+    if "..." in spec:
+        left, _, right = spec.partition("...")
+        base_rev = left or "HEAD"
+        head_rev = right or "HEAD"
+        mb = merge_base(repo, base_rev, head_rev)
+        if not mb:
+            die("no merge base between %s and %s" % (base_rev, head_rev))
+        base_sha = mb
+    elif ".." in spec:
+        left, _, right = spec.partition("..")
+        base_rev = left or "HEAD"
+        head_rev = right or "HEAD"
+        base_sha = resolve_sha(repo, base_rev)
+        if not base_sha:
+            die("cannot resolve '%s'" % base_rev)
+    else:
+        base_rev = spec
+        head_rev = "HEAD"
+        base_sha = resolve_sha(repo, base_rev)
+        if not base_sha:
+            die("cannot resolve '%s'" % base_rev)
+
+    head_sha = resolve_sha(repo, head_rev)
+    if not head_sha:
+        die("cannot resolve '%s'" % head_rev)
+    return base_rev, head_rev, base_sha, head_sha
+
+
+def commits_between(repo, base_sha, head_sha, no_merges=False):
+    """List (sha, subject) oldest-first for base..head."""
+    args = ["log", "--reverse", "--format=%H%x1f%s"]
+    if no_merges:
+        args.append("--no-merges")
+    args.append("%s..%s" % (base_sha, head_sha))
+    out = git(repo, *args)
+    commits = []
+    for line in out.splitlines():
+        if not line:
+            continue
+        sha, _, subject = line.partition("\x1f")
+        commits.append({"sha": sha.strip(), "subject": subject.strip()})
+    return commits
+
+
+def count_between(repo, base_rev, head_rev="HEAD"):
+    out = git(repo, "rev-list", "--count", "%s..%s" % (base_rev, head_rev),
+              check=False)
+    try:
+        return int(out.strip())
+    except ValueError:
+        return 0
+
+
+# ------------------------------------------------------------------------------
+# base auto-detection
+# ------------------------------------------------------------------------------
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def remember_base(repo, base_rev):
+    cfg = load_config()
+    cfg.setdefault("repos", {})[repo] = {"last_base": base_rev}
+    save_config(cfg)
+
+
+def origin_head(repo):
+    out = git(repo, "symbolic-ref", "--quiet", "--short",
+              "refs/remotes/origin/HEAD", check=False).strip()
+    return out or None
+
+
+def detect_base(repo, head_rev="HEAD"):
+    """Return (base_rev, source) for the best guess, or None."""
+    cfg = load_config()
+    last = cfg.get("repos", {}).get(repo, {}).get("last_base")
+    candidates = []
+    if last:
+        candidates.append((last, "last used"))
+    oh = origin_head(repo)
+    if oh:
+        candidates.append((oh, "origin/HEAD"))
+    for name in PRIMARY_BRANCHES:
+        candidates.append((name, "default branch"))
+
+    seen = set()
+    for rev, source in candidates:
+        if rev in seen:
+            continue
+        seen.add(rev)
+        if rev == head_rev:
+            continue
+        if not resolve_sha(repo, rev):
+            continue
+        if count_between(repo, rev, head_rev) > 0:
+            return rev, source
+    return None
+
+
+# ------------------------------------------------------------------------------
+# sessions
+# ------------------------------------------------------------------------------
+
+def session_path(repo, base_sha, head_sha):
+    import hashlib
+    name = os.path.basename(repo) or "repo"
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    digest = hashlib.sha1(repo.encode()).hexdigest()[:8]
+    fname = "%s-%s-%s-%s.json" % (name, digest, base_sha[:12], head_sha[:12])
+    return os.path.join(STATE_DIR, fname)
+
+
+def new_session(repo, base_rev, head_rev, base_sha, head_sha, commits,
+                head_ref=None):
+    return {
+        "version": 1,
+        "repo": repo,
+        "range_display": "%s..%s" % (base_rev, head_rev),
+        "base_rev": base_rev,
+        "head_rev": head_rev,
+        "base": base_sha,
+        "head": head_sha,
+        "head_ref": head_ref,  # branch name for staleness checks, if known
+        "created": now_iso(),
+        "updated": now_iso(),
+        "commits": commits,
+        "state": {},
+    }
+
+
+def load_session(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save_session(sess, path):
+    sess["updated"] = now_iso()
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(sess, fh, indent=2)
+    os.replace(tmp, path)
+
+
+def iter_session_files():
+    if not os.path.isdir(STATE_DIR):
+        return
+    for fname in sorted(os.listdir(STATE_DIR)):
+        if fname.endswith(".json"):
+            yield os.path.join(STATE_DIR, fname)
+
+
+def find_sessions(repo=None):
+    """All sessions, newest first; optionally filtered to one repo."""
+    found = []
+    for path in iter_session_files() or []:
+        try:
+            sess = load_session(path)
+        except (OSError, ValueError):
+            continue
+        if repo and sess.get("repo") != repo:
+            continue
+        sess["_path"] = path
+        found.append(sess)
+    found.sort(key=lambda s: s.get("updated", ""), reverse=True)
+    return found
+
+
+def latest_session(repo):
+    sessions = find_sessions(repo)
+    return sessions[0] if sessions else None
+
+
+def progress(sess):
+    total = len(sess["commits"])
+    done = sum(1 for c in sess["commits"]
+               if sess["state"].get(c["sha"], {}).get("reviewed"))
+    return done, total
+
+
+def current_branch(repo):
+    out = git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+    return out if out and out != "HEAD" else None
+
+
+def is_stale(sess):
+    """True if the branch moved since the session was created, or the stored
+    commits no longer match what base..head resolves to."""
+    ref = sess.get("head_ref")
+    if ref:
+        live = resolve_sha(sess["repo"], ref)
+        if live and live != sess["head"]:
+            return True
+    try:
+        live = commits_between(sess["repo"], sess["base"], sess["head"])
+    except GitError:
+        return True
+    return [c["sha"] for c in live] != [c["sha"] for c in sess["commits"]]
+
+
+def entry_state(sess, sha):
+    return sess["state"].setdefault(
+        sha, {"reviewed": False, "note": "", "reviewed_at": None})
+
+
+def set_reviewed(sess, sha, reviewed):
+    st = entry_state(sess, sha)
+    st["reviewed"] = reviewed
+    st["reviewed_at"] = now_iso() if reviewed else None
+
+
+def set_note(sess, sha, note):
+    st = entry_state(sess, sha)
+    st["note"] = note
+
+
+def resolve_commit(sess, ref):
+    """Resolve a full sha, sha prefix, or 1-based checklist index."""
+    shas = [c["sha"] for c in sess["commits"]]
+    if ref.isdigit():
+        idx = int(ref)
+        if 1 <= idx <= len(shas):
+            return shas[idx - 1]
+    matches = [s for s in shas if s.startswith(ref)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        die("ambiguous commit '%s' (%d matches)" % (ref, len(matches)))
+    return None
+
+
+def adopt_forward_session(repo, base_sha, head_sha, commits):
+    """If a session exists for the same repo+base whose head is an ancestor of
+    the new head (branch simply advanced), carry its marks/notes forward.
+
+    Returns (session, path, adopted_from) — adopted_from is None for a fresh
+    session.
+    """
+    for old in find_sessions(repo):
+        if old["base"] != base_sha or old["head"] == head_sha:
+            continue
+        if not merge_base(repo, old["head"], head_sha) == old["head"]:
+            continue  # rebased / diverged: leave the old session untouched
+        sess = new_session(repo, old["base_rev"], old["head_rev"],
+                           base_sha, head_sha, commits)
+        sess["head_rev"] = old["head_rev"]
+        sess["range_display"] = old["range_display"]
+        sess["head_ref"] = old.get("head_ref")
+        sess["created"] = old["created"]
+        known = {c["sha"] for c in commits}
+        for sha, st in old["state"].items():
+            if sha in known:
+                sess["state"][sha] = st
+        path = session_path(repo, base_sha, head_sha)
+        save_session(sess, path)
+        try:
+            os.unlink(old["_path"])
+        except OSError:
+            pass
+        return sess, path, old
+    return None, None, None
+
+
+# ------------------------------------------------------------------------------
+# pre-review checks
+# ------------------------------------------------------------------------------
+#
+# Deterministic subset of the Ubuntu merge-proposal review essentials
+# (https://ubuntu.com/project/docs/contributors/advanced/review-a-merge-proposal/).
+# Results use the guide's own symbols:
+#   +  OK    !  not OK    ?  question    N  not applicable    S  skipped
+#
+# User hooks: executables in $XDG_CONFIG_HOME/commit-review/hooks.d/range/ and
+# hooks.d/commit/, printing "<symbol>\t<message>" lines. Hook environment
+# provides COMMIT_REVIEW_REPO/BASE/HEAD/RANGE (plus _SHA/_SUBJECT for commit
+# hooks). Anything that needs debian/ files reports N on non-packaging repos.
+
+HOOKS_DIR = os.path.join(XDG_CONFIG, "commit-review", "hooks.d")
+CHECK_TIMEOUT = 5
+
+KNOWN_RELEASES = [
+    "trusty", "xenial", "bionic", "focal", "jammy", "noble",
+    "oracular", "plucky", "questing", "resolute", "stonking",
+]
+
+UBUNTU_MAINTAINER = "ubuntu-devel-discuss@lists.ubuntu.com"
+
+CHLOG_HEADER = re.compile(
+    r"^(?P<src>[a-z0-9][a-z0-9+.-]*)\s+\((?P<version>[^)]+)\)"
+    r"\s+(?P<dists>[^;]+);\s*(?P<kv>.*)$")
+CHLOG_TRAILER = re.compile(
+    r"^ -- (?P<who>.*?)\s*<(?P<email>[^>\s]+)>\s+(?P<date>\S.*)$")
+
+
+def R(cid, symbol, message):
+    return {"id": cid, "symbol": symbol, "message": message}
+
+
+def git_show_file(repo, sha, path):
+    proc = subprocess.run(
+        ["git", "-C", repo, "show", "%s:%s" % (sha, path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", errors="replace")
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def git_files_at(repo, sha, prefix):
+    out = git(repo, "ls-tree", "-r", "--name-only", sha, "--", prefix,
+              check=False)
+    return [l for l in out.splitlines() if l.strip()]
+
+
+def parse_changelog_top(text):
+    """Parse the first stanza of a debian/changelog. None if unparseable."""
+    if not text or not text.strip():
+        return None
+    lines = text.splitlines()
+    mhdr = CHLOG_HEADER.match(lines[0])
+    if not mhdr:
+        return None
+    kv = {}
+    for pair in mhdr.group("kv").split():
+        k, _, v = pair.partition("=")
+        if v:
+            kv[k] = v
+    body = []
+    trailer = None
+    for line in lines[1:]:
+        tm = CHLOG_TRAILER.match(line)
+        if tm:
+            trailer = tm
+            break
+        body.append(line)
+    return {
+        "source": mhdr.group("src"),
+        "version": mhdr.group("version"),
+        "dists": mhdr.group("dists").split(),
+        "urgency": kv.get("urgency"),
+        "author": trailer.group("who") if trailer else None,
+        "email": trailer.group("email") if trailer else None,
+        "body": "\n".join(body),
+    }
+
+
+def changelog_top(ctx, which):
+    """Memoized (parsed-top, raw-text) of debian/changelog at base/head."""
+    key = "_changelog_" + which
+    if key not in ctx["_memo"]:
+        raw = git_show_file(ctx["repo"], ctx[which], "debian/changelog")
+        ctx["_memo"][key] = (parse_changelog_top(raw), raw)
+    return ctx["_memo"][key]
+
+
+def control_fields(ctx, which):
+    """Memoized (first-paragraph fields, raw-text) of debian/control."""
+    key = "_control_" + which
+    if key not in ctx["_memo"]:
+        raw = git_show_file(ctx["repo"], ctx[which], "debian/control")
+        fields = {}
+        if raw:
+            for line in raw.splitlines():
+                if not line.strip():
+                    break  # source paragraph only
+                mfield = re.match(r"^([A-Za-z-]+):\s*(.*)$", line)
+                if mfield:
+                    fields[mfield.group(1)] = mfield.group(2).strip()
+        ctx["_memo"][key] = (fields, raw)
+    return ctx["_memo"][key]
+
+
+def version_syntax_ok(ver):
+    if shutil.which("dpkg"):
+        return subprocess.run(
+            ["dpkg", "--compare-versions", ver, "gt", "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL).returncode == 0
+    return bool(re.match(r"^\d[A-Za-z0-9.+:~_-]*$", ver))
+
+
+def dpkg_version_newer(new, old):
+    """True/False via dpkg --compare-versions; None without dpkg."""
+    if not shutil.which("dpkg"):
+        return None
+    return subprocess.run(
+        ["dpkg", "--compare-versions", new, "gt", old],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+# --- range-level built-ins ----------------------------------------------------
+
+def check_changelog_stanza(ctx):
+    top_h, raw_h = changelog_top(ctx, "head")
+    if raw_h is None:
+        return [R("changelog-stanza", "N", "no debian/changelog at head")]
+    if top_h is None:
+        return [R("changelog-stanza", "!", "debian/changelog does not parse")]
+    top_b, _ = changelog_top(ctx, "base")
+    if top_b and top_b["version"] == top_h["version"]:
+        return [R("changelog-stanza", "!",
+                  "no new changelog stanza (top entry still %s)"
+                  % top_h["version"])]
+    return [R("changelog-stanza", "+", "new stanza %s" % top_h["version"])]
+
+
+def check_changelog_format(ctx):
+    top_h, raw_h = changelog_top(ctx, "head")
+    if raw_h is None:
+        return [R("changelog-format", "N", "no debian/changelog at head")]
+    if top_h is None:
+        return [R("changelog-format", "!", "top stanza does not parse")]
+    problems = []
+    if not top_h["dists"]:
+        problems.append("no distribution")
+    if not top_h["urgency"]:
+        problems.append("no urgency=")
+    if not top_h["author"] or not top_h["email"]:
+        problems.append("missing '-- Name <email>' trailer")
+    if problems:
+        return [R("changelog-format", "!", "; ".join(problems))]
+    return [R("changelog-format", "+", "urgency=%s · %s <%s>"
+              % (top_h["urgency"], top_h["author"], top_h["email"]))]
+
+
+def check_changelog_version(ctx):
+    top_h, raw_h = changelog_top(ctx, "head")
+    if raw_h is None:
+        return [R("changelog-version", "N", "no debian/changelog at head")]
+    if top_h is None:
+        return [R("changelog-version", "N", "unparseable (see format check)")]
+    ver = top_h["version"]
+    if not version_syntax_ok(ver):
+        return [R("changelog-version", "!", "invalid version '%s'" % ver)]
+    out = []
+    top_b, _ = changelog_top(ctx, "base")
+    if top_b:
+        newer = dpkg_version_newer(ver, top_b["version"])
+        if newer is False and ver != top_b["version"]:
+            out.append(R("changelog-version", "!",
+                         "version %s not greater than %s"
+                         % (ver, top_b["version"])))
+        old_rev = top_b["version"].rsplit("-", 1)[-1]
+        new_rev = ver.rsplit("-", 1)[-1]
+        if "ubuntu" in old_rev and "ubuntu" not in new_rev:
+            out.append(R("changelog-version", "?",
+                         "ubuntu suffix dropped: %s -> %s"
+                         % (top_b["version"], ver)))
+    if not out:
+        out.append(R("changelog-version", "+", ver))
+    return out
+
+
+def check_changelog_codename(ctx):
+    top_h, _ = changelog_top(ctx, "head")
+    if not top_h:
+        return [R("changelog-codename", "N", "no parseable changelog")]
+    out = []
+    for dist in top_h["dists"]:
+        if dist == "UNRELEASED":
+            out.append(R("changelog-codename", "?",
+                         "targets UNRELEASED (dch artifact?)"))
+            continue
+        mm = re.match(r"^([a-z]+)(-(proposed|updates|security|backports))?$",
+                      dist)
+        if not mm:
+            out.append(R("changelog-codename", "!",
+                         "malformed distribution '%s'" % dist))
+        elif mm.group(1) not in KNOWN_RELEASES:
+            out.append(R("changelog-codename", "?",
+                         "unknown codename '%s'" % dist))
+    if not out:
+        out.append(R("changelog-codename", "+",
+                     "targets %s" % ", ".join(top_h["dists"])))
+    return out
+
+
+def check_changelog_bugref(ctx):
+    top_h, _ = changelog_top(ctx, "head")
+    if not top_h:
+        return [R("changelog-bugref", "N", "no parseable changelog")]
+    bugs = sorted(set(re.findall(r"LP:\s*#\d+", top_h["body"])))
+    if bugs:
+        return [R("changelog-bugref", "+", ", ".join(bugs))]
+    return [R("changelog-bugref", "?",
+              "no LP: # bug reference in new stanza")]
+
+
+def check_maintainer(ctx):
+    fields_h, raw_h = control_fields(ctx, "head")
+    if raw_h is None:
+        return [R("maintainer", "N", "no debian/control at head")]
+    maint = fields_h.get("Maintainer", "")
+    mem = re.search(r"<([^>]+)>", maint)
+    email = mem.group(1) if mem else maint
+    fields_b, _ = control_fields(ctx, "base")
+    if email == UBUNTU_MAINTAINER:
+        if (fields_b and fields_b.get("Maintainer") != maint
+                and "XSBC-Original-Maintainer" not in fields_h):
+            return [R("maintainer", "?",
+                      "Maintainer updated but XSBC-Original-Maintainer "
+                      "missing")]
+        return [R("maintainer", "+", "Maintainer: %s" % maint)]
+    if fields_b and fields_b.get("Maintainer") == maint:
+        return [R("maintainer", "!",
+                  "Maintainer not updated to %s (run update-maintainer)"
+                  % UBUNTU_MAINTAINER)]
+    return [R("maintainer", "?",
+              "Maintainer is '%s', not the Ubuntu developers address"
+              % maint)]
+
+
+def patch_info(ctx):
+    """Memoized (patch_files, series_entries, source_format) at head."""
+    if "_patches" not in ctx["_memo"]:
+        names = git_files_at(ctx["repo"], ctx["head"], "debian/patches")
+        patch_files = [n for n in names
+                       if os.path.splitext(n)[1] in (".patch", ".diff")
+                       and os.path.basename(n) != "series"]
+        entries = []
+        raw_series = git_show_file(ctx["repo"], ctx["head"],
+                                   "debian/patches/series")
+        if raw_series:
+            for line in raw_series.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                entries.append(s.split()[0])
+        fmt = git_show_file(ctx["repo"], ctx["head"], "debian/source/format")
+        fmt = fmt.strip() if fmt else None
+        ctx["_memo"]["_patches"] = (patch_files, entries, fmt)
+    return ctx["_memo"]["_patches"]
+
+
+def check_patch_series(ctx):
+    patch_files, entries, fmt = patch_info(ctx)
+    _, raw_ch = changelog_top(ctx, "head")
+    if raw_ch is None and fmt is None and not patch_files:
+        return [R("patch-series", "N", "no packaging metadata")]
+    out = []
+    if fmt is None:
+        out.append(R("patch-series", "?",
+                     "no debian/source/format (legacy 1.0)"))
+    basenames = {os.path.basename(f) for f in patch_files}
+    for e in entries:
+        if e not in basenames:
+            out.append(R("patch-series", "!",
+                         "series lists missing patch: %s" % e))
+    for f in sorted(basenames):
+        if f not in entries:
+            out.append(R("patch-series", "?", "patch not in series: %s" % f))
+    if fmt == "3.0 (native)" and patch_files:
+        out.append(R("patch-series", "?",
+                     "patches present but source format is 3.0 (native)"))
+    if not out:
+        if patch_files:
+            out.append(R("patch-series", "+",
+                         "%d patch(es), all in series" % len(patch_files)))
+        else:
+            out.append(R("patch-series", "+", "no patches"))
+    return out
+
+
+def dep3_fields(text):
+    """Extract DEP-3 header fields from the top of a patch file."""
+    fields = {}
+    for line in text.splitlines():
+        if not line.strip():
+            if fields:
+                break  # end of header block
+            continue
+        mfield = re.match(r"^([A-Z][A-Za-z-]*):\s*(.*)$", line)
+        if mfield:
+            fields[mfield.group(1)] = mfield.group(2).strip()
+        elif line.startswith((" ", "\t")) and fields:
+            continue  # continuation line
+        else:
+            break  # reached patch body
+    return fields
+
+
+def patches_touched(ctx):
+    """Patch files added/modified in the range (excluding series)."""
+    out = git(ctx["repo"], "diff", "--name-status", ctx["base"], ctx["head"],
+              "--", "debian/patches", check=False)
+    touched = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0] in ("A", "M"):
+            p = parts[1]
+            if (os.path.basename(p) != "series"
+                    and os.path.splitext(p)[1] in (".patch", ".diff")):
+                touched.append(p)
+    return touched
+
+
+FORWARDED_FIELDS = ("Forwarded", "Origin", "Bug", "Bug-Ubuntu", "Bug-Debian")
+
+
+def check_patch_dep3(ctx):
+    touched = patches_touched(ctx)
+    _, raw_ch = changelog_top(ctx, "head")
+    if raw_ch is None and not touched:
+        return [R("patch-dep3", "N", "no packaging metadata")]
+    if not touched:
+        return [R("patch-dep3", "+", "no new patches")]
+    out = []
+    for path in touched:
+        name = os.path.basename(path)
+        content = git_show_file(ctx["repo"], ctx["head"], path) or ""
+        fields = dep3_fields(content)
+        problems = []
+        if not (fields.get("Subject") or fields.get("Description")):
+            problems.append("no Subject/Description (DEP-3)")
+        if not any(k in fields for k in FORWARDED_FIELDS):
+            problems.append("no Forwarded: header "
+                            "(use 'not-needed' if Ubuntu-only)")
+        if problems:
+            out.extend(R("patch-dep3", "!", "%s: %s" % (name, p))
+                       for p in problems)
+        else:
+            out.append(R("patch-dep3", "+", "%s: DEP-3 ok" % name))
+    return out
+
+
+def check_logical_tag(ctx):
+    out = git(ctx["repo"], "tag", "--list", "logical/*",
+              "--sort=-creatordate", "--format=%(refname)", check=False)
+    tags = [t.strip() for t in out.splitlines() if t.strip()][:40]
+    if not tags:
+        return [R("logical-tag", "N", "no logical/* tags")]
+    top_b, _ = changelog_top(ctx, "base")
+    if not top_b:
+        return [R("logical-tag", "N", "no parseable base changelog")]
+    want = top_b["version"]
+    for tag in tags:
+        raw = git_show_file(ctx["repo"], tag, "debian/changelog")
+        top = parse_changelog_top(raw) if raw else None
+        if top and top["version"] == want:
+            return [R("logical-tag", "+",
+                      "%s matches base version %s"
+                      % (tag.split("/")[-1], want))]
+    return [R("logical-tag", "!",
+              "no logical tag matches base changelog version %s" % want)]
+
+
+RANGE_CHECKS = [
+    check_changelog_stanza,
+    check_changelog_format,
+    check_changelog_version,
+    check_changelog_codename,
+    check_changelog_bugref,
+    check_maintainer,
+    check_patch_series,
+    check_patch_dep3,
+    check_logical_tag,
+]
+
+
+# --- per-commit built-in ------------------------------------------------------
+
+def check_commit_added_patches(ctx, sha):
+    """Flag patches introduced by this commit that fail series/DEP-3."""
+    out = git(ctx["repo"], "show", "--name-status", "--format=", sha,
+              check=False)
+    added = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0] == "A":
+            p = parts[1]
+            if (p.startswith("debian/patches/")
+                    and os.path.basename(p) != "series"
+                    and os.path.splitext(p)[1] in (".patch", ".diff")):
+                added.append(p)
+    if not added:
+        return []
+    _, entries, _ = patch_info(ctx)
+    results = []
+    for p in added:
+        name = os.path.basename(p)
+        if name not in entries:
+            results.append(R("commit-patch", "?",
+                             "adds %s (not in series)" % name))
+        fields = dep3_fields(git_show_file(ctx["repo"], ctx["head"], p) or "")
+        if not any(k in fields for k in FORWARDED_FIELDS):
+            results.append(R("commit-patch", "!",
+                             "adds %s (no Forwarded: header)" % name))
+        elif not (fields.get("Subject") or fields.get("Description")):
+            results.append(R("commit-patch", "!",
+                             "adds %s (no Subject/Description)" % name))
+    return results
+
+
+# --- user hooks ---------------------------------------------------------------
+
+def hook_env(ctx, commit=None):
+    env = dict(os.environ)
+    env.update({
+        "COMMIT_REVIEW_REPO": ctx["repo"],
+        "COMMIT_REVIEW_BASE": ctx["base"],
+        "COMMIT_REVIEW_HEAD": ctx["head"],
+        "COMMIT_REVIEW_RANGE": ctx.get("range_display", ""),
+    })
+    if commit:
+        env["COMMIT_REVIEW_SHA"] = commit["sha"]
+        env["COMMIT_REVIEW_SUBJECT"] = commit["subject"]
+    return env
+
+
+def parse_hook_line(line, hook_name):
+    """Accept '<symbol>\t<message>' or '<symbol> <message>'."""
+    line = line.rstrip()
+    if not line:
+        return None
+    if "\t" in line:
+        sym, msg = line.split("\t", 1)
+    elif len(line) > 2 and line[0] in "+!?NS" and line[1] == " ":
+        sym, msg = line[0], line[2:]
+    else:
+        sym, msg = "?", line
+    sym = sym.strip()
+    if sym not in ("+", "!", "?", "N", "S"):
+        sym, msg = "?", line
+    return R("hook:" + hook_name, sym, msg.strip())
+
+
+def run_hooks(scope, ctx, commit=None):
+    """Run executables in hooks.d/<scope>/, collecting their verdicts."""
+    hookdir = os.path.join(HOOKS_DIR, scope)
+    if not os.path.isdir(hookdir):
+        return []
+    results = []
+    for name in sorted(os.listdir(hookdir)):
+        path = os.path.join(hookdir, name)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            proc = subprocess.run([path], env=hook_env(ctx, commit),
+                                  cwd=ctx["repo"],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,
+                                  encoding="utf-8", errors="replace",
+                                  timeout=CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            results.append(R("hook:" + name, "?", "timed out"))
+            continue
+        except OSError as exc:
+            results.append(R("hook:" + name, "?", "cannot run: %s" % exc))
+            continue
+        if proc.returncode != 0:
+            detail = proc.stderr.strip().splitlines()
+            results.append(R("hook:" + name, "?",
+                             "exited %d%s" % (proc.returncode,
+                             ": " + detail[-1] if detail else "")))
+            continue
+        for line in proc.stdout.splitlines():
+            parsed = parse_hook_line(line, name)
+            if parsed:
+                results.append(parsed)
+    return results
+
+
+# --- engine & report ----------------------------------------------------------
+
+def run_checks(sess):
+    """Run built-ins + hooks; returns the checks payload (also JSON-safe)."""
+    ctx = {"repo": sess["repo"], "base": sess["base"], "head": sess["head"],
+           "commits": sess["commits"], "range_display": sess["range_display"],
+           "_memo": {}}
+    results = []
+    for fn in RANGE_CHECKS:
+        try:
+            results.extend(fn(ctx))
+        except Exception as exc:
+            results.append(R(fn.__name__, "?", "check error: %s" % exc))
+    results.extend(run_hooks("range", ctx))
+    commit_results = {}
+    for c in sess["commits"]:
+        rs = check_commit_added_patches(ctx, c["sha"])
+        rs.extend(run_hooks("commit", ctx, c))
+        if rs:
+            commit_results[c["sha"]] = rs
+    return {"ran_at": now_iso(), "results": results, "commit": commit_results}
+
+
+def count_symbols(payload):
+    counts = {"+": 0, "!": 0, "?": 0, "N": 0, "S": 0}
+    for r in payload.get("results", []):
+        counts[r["symbol"]] = counts.get(r["symbol"], 0) + 1
+    for rs in payload.get("commit", {}).values():
+        for r in rs:
+            counts[r["symbol"]] = counts.get(r["symbol"], 0) + 1
+    return counts
+
+
+def checks_brief(payload):
+    counts = count_symbols(payload)
+    parts = []
+    if counts["+"]:
+        parts.append("%d pass" % counts["+"])
+    if counts["!"]:
+        parts.append("%d fail" % counts["!"])
+    if counts["?"]:
+        parts.append("%d question%s" % (counts["?"],
+                                        "" if counts["?"] == 1 else "s"))
+    return " · ".join(parts) if parts else "all n/a"
+
+
+SYM_COLORS = {"+": GREEN, "!": RED, "?": YELLOW, "N": DIM, "S": DIM}
+
+
+def render_report(sess):
+    payload = sess.get("checks")
+    if not payload:
+        return ("pre-review checks · %s · not run\n\n"
+                "(run: commit-review check --refresh)\n"
+                % sess["range_display"])
+    lines = ["pre-review checks · %s · %s"
+             % (sess["range_display"], payload.get("ran_at", "?")), ""]
+    for r in payload["results"]:
+        col = SYM_COLORS.get(r["symbol"], "")
+        lines.append("%s%s%s  %-20s %s"
+                     % (col, r["symbol"], RESET, r["id"], r["message"]))
+    commit_map = payload.get("commit", {})
+    if commit_map:
+        lines.append("")
+        lines.append("per-commit:")
+        for c in sess["commits"]:
+            rs = commit_map.get(c["sha"])
+            if not rs:
+                continue
+            lines.append("  %s%s %s%s" % (BOLD, c["sha"][:7], c["subject"],
+                                          RESET))
+            for r in rs:
+                col = SYM_COLORS.get(r["symbol"], "")
+                lines.append("    %s%s%s  %s"
+                             % (col, r["symbol"], RESET, r["message"]))
+    lines.append("")
+    lines.append(checks_brief(payload))
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------------------------
+# rendering (fzf list, preview, status, export)
+# ------------------------------------------------------------------------------
+
+HELP_LINE = ("space toggle · ^n note · ^e editor · ^o pager · ^r report · "
+             "^w wrap · esc done")
+
+
+def status_line(sess):
+    done, total = progress(sess)
+    seg = ""
+    payload = sess.get("checks")
+    if payload:
+        counts = count_symbols(payload)
+        bits = []
+        if counts["+"]:
+            bits.append(A_GREEN + "%d+" % counts["+"] + A_RESET)
+        if counts["?"]:
+            bits.append(A_YELLOW + "%d?" % counts["?"] + A_RESET)
+        if counts["!"]:
+            bits.append(A_RED + "%d!" % counts["!"] + A_RESET)
+        if bits:
+            seg = " · checks " + " ".join(bits)
+    return ("%s %s%d/%d reviewed%s · %s%s%s%s · %s%s%s"
+            % ("·", A_BOLD, done, total, A_RESET,
+               A_CYAN, sess["range_display"], A_RESET, seg,
+               A_DIM, HELP_LINE, A_RESET))
+
+
+def list_line(sess, commit):
+    st = sess["state"].get(commit["sha"], {})
+    reviewed = st.get("reviewed")
+    note = (st.get("note") or "").strip()
+    if reviewed:
+        glyph = A_GREEN + "✔" + A_RESET
+    else:
+        glyph = A_DIM + "○" + A_RESET
+    short = commit["sha"][:7]
+    subject = commit["subject"]
+    if reviewed:
+        body = "%s%s %s%s" % (A_DIM, short, subject, A_RESET)
+    else:
+        body = "%s %s" % (short, subject)
+    if note:
+        first = note.splitlines()[0]
+        if len(first) > 48:
+            first = first[:47] + "…"
+        body += "  %s✎ %s%s" % (A_CYAN, first, A_RESET)
+    commit_checks = (sess.get("checks") or {}).get("commit", {})
+    syms = {r["symbol"] for r in commit_checks.get(commit["sha"], [])}
+    if "!" in syms:
+        body += "  %s⚠%s" % (A_RED, A_RESET)
+    elif "?" in syms:
+        body += "  %s⚠%s" % (A_YELLOW, A_RESET)
+    return "%s %s %s" % (commit["sha"], glyph, body)
+
+
+def render_list(sess):
+    lines = [status_line(sess)]
+    lines.extend(list_line(sess, c) for c in sess["commits"])
+    return "\n".join(lines) + "\n"
+
+
+def render_preview(sess, sha):
+    out = []
+    st = sess["state"].get(sha, {})
+    note = (st.get("note") or "").strip()
+    reviewed = st.get("reviewed")
+    mark = ("%s✔ reviewed%s" % (A_GREEN + A_BOLD, A_RESET) if reviewed
+            else "%s○ not reviewed yet%s" % (A_DIM, A_RESET))
+    out.append(mark)
+    if note:
+        out.append("%s✎ your note:%s" % (A_CYAN + A_BOLD, A_RESET))
+        for line in note.splitlines():
+            out.append("%s  %s%s" % (A_CYAN, line, A_RESET))
+    sym_colors = {"!": A_RED, "?": A_YELLOW}
+    for r in (sess.get("checks") or {}).get("commit", {}).get(sha, []):
+        col = sym_colors.get(r["symbol"], A_DIM)
+        out.append("%s⚠ %s %s%s" % (col, r["symbol"], r["message"], A_RESET))
+    out.append(A_DIM + "─" * 40 + A_RESET)
+    try:
+        diff = git(sess["repo"], "show", "--color=always", "--stat",
+                   "--patch", sha)
+    except GitError as exc:
+        diff = "(commit no longer available: %s)" % exc
+    if len(diff) > 500_000:
+        diff = diff[:500_000] + "\n… (diff truncated)"
+    out.append(diff.rstrip("\n"))
+    return "\n".join(out) + "\n"
+
+
+def render_status(sess):
+    done, total = progress(sess)
+    lines = ["%d/%d reviewed · %s" % (done, total, sess["range_display"])]
+    payload = sess.get("checks")
+    commit_checks = {}
+    if payload:
+        counts = count_symbols(payload)
+        if counts["+"] or counts["!"] or counts["?"]:
+            lines.append("pre-review: %s" % checks_brief(payload))
+            for r in payload["results"]:
+                if r["symbol"] in ("!", "?"):
+                    col = SYM_COLORS.get(r["symbol"], "")
+                    lines.append("  %s%s%s %s — %s" % (col, r["symbol"], RESET,
+                                                       r["id"], r["message"]))
+        commit_checks = payload.get("commit", {})
+    for c in sess["commits"]:
+        st = sess["state"].get(c["sha"], {})
+        glyph = (GREEN + "✔" + RESET) if st.get("reviewed") else (DIM + "○" + RESET)
+        lines.append("%s %s %s" % (glyph, c["sha"][:7], c["subject"]))
+        note = (st.get("note") or "").strip()
+        if note:
+            for line in note.splitlines():
+                lines.append("    %s✎ %s%s" % (CYAN, line, RESET))
+        for r in commit_checks.get(c["sha"], []):
+            col = SYM_COLORS.get(r["symbol"], "")
+            lines.append("    %s⚠ %s %s%s" % (col, r["symbol"],
+                                               r["message"], RESET))
+    return "\n".join(lines) + "\n"
+
+
+def export_markdown(sess):
+    done, total = progress(sess)
+    lines = ["## Commit review: %s (%d/%d reviewed)" %
+             (sess["range_display"], done, total), ""]
+    for c in sess["commits"]:
+        st = sess["state"].get(c["sha"], {})
+        box = "x" if st.get("reviewed") else " "
+        note = (st.get("note") or "").strip()
+        if "\n" not in note and note:
+            lines.append("- [%s] `%s` %s — %s"
+                         % (box, c["sha"][:7], c["subject"], note))
+        else:
+            lines.append("- [%s] `%s` %s" % (box, c["sha"][:7], c["subject"]))
+            for line in note.splitlines():
+                lines.append("  > %s" % line)
+    lines.extend(export_checks_markdown(sess))
+    return "\n".join(lines) + "\n"
+
+
+def export_checks_markdown(sess):
+    payload = sess.get("checks")
+    if not payload:
+        return []
+    counts = count_symbols(payload)
+    if not counts["!"] and not counts["?"]:
+        return []
+    lines = ["", "### Pre-review checks (%s)" % checks_brief(payload), ""]
+    for r in payload["results"]:
+        if r["symbol"] in ("!", "?"):
+            lines.append("- **%s** %s — %s"
+                         % (r["symbol"], r["id"], r["message"]))
+    for c in sess["commits"]:
+        for r in payload.get("commit", {}).get(c["sha"], []):
+            if r["symbol"] in ("!", "?"):
+                lines.append("- **%s** `%s` %s"
+                             % (r["symbol"], c["sha"][:7], r["message"]))
+    if counts["+"]:
+        lines.append("- (%d check%s passed)"
+                     % (counts["+"], "" if counts["+"] == 1 else "s"))
+    return lines
+
+
+def export_text(sess):
+    done, total = progress(sess)
+    lines = ["commit review: %s (%d/%d reviewed)"
+             % (sess["range_display"], done, total)]
+    for c in sess["commits"]:
+        st = sess["state"].get(c["sha"], {})
+        box = "x" if st.get("reviewed") else " "
+        lines.append("[%s] %s %s" % (box, c["sha"][:7], c["subject"]))
+        note = (st.get("note") or "").strip()
+        for line in note.splitlines():
+            lines.append("    note: %s" % line)
+    payload = sess.get("checks")
+    if payload:
+        counts = count_symbols(payload)
+        if counts["!"] or counts["?"]:
+            lines.append("")
+            lines.append("pre-review checks: %s" % checks_brief(payload))
+            for r in payload["results"]:
+                if r["symbol"] in ("!", "?"):
+                    lines.append("  %s %s — %s" % (r["symbol"], r["id"],
+                                                   r["message"]))
+            for c in sess["commits"]:
+                for r in payload.get("commit", {}).get(c["sha"], []):
+                    if r["symbol"] in ("!", "?"):
+                        lines.append("  %s %s %s" % (r["symbol"], c["sha"][:7],
+                                                     r["message"]))
+    return "\n".join(lines) + "\n"
+
+
+def export_json(sess):
+    done, total = progress(sess)
+    payload = {
+        "range": sess["range_display"],
+        "repo": sess["repo"],
+        "base": sess["base"],
+        "head": sess["head"],
+        "reviewed": done,
+        "total": total,
+        "commits": [
+            {
+                "sha": c["sha"],
+                "subject": c["subject"],
+                "reviewed": bool(sess["state"].get(c["sha"], {})
+                                 .get("reviewed")),
+                "note": sess["state"].get(c["sha"], {}).get("note") or "",
+            }
+            for c in sess["commits"]
+        ],
+    }
+    if sess.get("checks"):
+        payload["checks"] = sess["checks"]
+    return json.dumps(payload, indent=2) + "\n"
+
+
+# ------------------------------------------------------------------------------
+# tty prompting (used inside fzf execute bindings)
+# ------------------------------------------------------------------------------
+
+def tty_prompt(prompt, prefill=""):
+    """Read a line on /dev/tty with readline prefill. Returns None on ^C/^D."""
+    try:
+        import readline
+    except ImportError:
+        readline = None
+    old_in, old_out = sys.stdin, sys.stdout
+    try:
+        sys.stdin = open("/dev/tty", "r", encoding="utf-8", errors="replace")
+        sys.stdout = open("/dev/tty", "w", encoding="utf-8", errors="replace")
+        if readline and prefill:
+            readline.set_startup_hook(lambda: readline.insert_text(prefill))
+        try:
+            return input(prompt)
+        finally:
+            if readline and prefill:
+                readline.set_startup_hook()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    finally:
+        try:
+            sys.stdin.close()
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.stdin, sys.stdout = old_in, old_out
+
+
+def tty_print(msg):
+    try:
+        with open("/dev/tty", "w", encoding="utf-8", errors="replace") as tty:
+            tty.write(msg + "\n")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------------------
+# hidden plumbing commands (fzf data backend)
+# ------------------------------------------------------------------------------
+
+def cmd__list(path):
+    sys.stdout.write(render_list(load_session(path)))
+
+
+def cmd__show(path, sha):
+    sys.stdout.write(render_preview(load_session(path), sha))
+
+
+def cmd__toggle(path, sha):
+    sess = load_session(path)
+    st = entry_state(sess, sha)
+    set_reviewed(sess, sha, not st.get("reviewed"))
+    save_session(sess, path)
+
+
+def cmd__note(path, sha):
+    sess = load_session(path)
+    existing = (sess["state"].get(sha, {}).get("note") or "")
+    prefill = " ".join(existing.split())  # one-line-ify for readline
+    subject = next((c["subject"] for c in sess["commits"] if c["sha"] == sha),
+                   sha[:7])
+    tty_print("\033[2mnote for %s — %s\033[0m" % (sha[:7], subject))
+    if existing and existing != prefill:
+        tty_print("\033[36mcurrent note (multi-line; use ^E to edit):\033[0m")
+        for line in existing.splitlines():
+            tty_print("  " + line)
+    text = tty_prompt("note (empty clears, ^C cancels): ", prefill)
+    if text is None:
+        return
+    set_note(sess, sha, text.strip())
+    save_session(sess, path)
+
+
+def cmd__note_editor(path, sha):
+    sess = load_session(path)
+    existing = sess["state"].get(sha, {}).get("note") or ""
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    fd, tmp = tempfile.mkstemp(prefix="commit-review-note-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(existing)
+        proc = subprocess.run(shlex.split(editor) + [tmp])
+        if proc.returncode != 0:
+            tty_print("editor exited with %d; note unchanged"
+                      % proc.returncode)
+            return
+        with open(tmp, encoding="utf-8", errors="replace") as fh:
+            note = fh.read().strip()
+        set_note(sess, sha, note)
+        save_session(sess, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def cmd__page(path, sha):
+    sess = load_session(path)
+    pager = os.environ.get("PAGER") or "less -R"
+    cmd = "git -C %s show --color=always %s | %s" % (
+        shlex.quote(sess["repo"]), shlex.quote(sha), pager)
+    subprocess.run(cmd, shell=True)
+
+
+def cmd__page_report(path):
+    sess = load_session(path)
+    if "checks" not in sess:
+        sess["checks"] = run_checks(sess)
+        save_session(sess, path)
+    pager = os.environ.get("PAGER") or "less -R"
+    proc = subprocess.Popen(shlex.split(pager), stdin=subprocess.PIPE,
+                            encoding="utf-8", errors="replace")
+    proc.communicate(render_report(sess))
+
+
+# ------------------------------------------------------------------------------
+# fzf front-ends
+# ------------------------------------------------------------------------------
+
+def self_cmd():
+    return shlex.quote(os.path.realpath(sys.argv[0]))
+
+
+def have_fzf():
+    if os.environ.get("COMMIT_REVIEW_NO_FZF"):
+        return False
+    return shutil.which("fzf") is not None
+
+
+def run_checklist(sess, path):
+    """The main interactive review UI. Returns fzf's exit code."""
+    sf = shlex.quote(path)
+    me = self_cmd()
+    list_cmd = "%s _list %s" % (me, sf)
+    # execute (not execute-silent) waits for the mutation to finish, and
+    # reload-sync waits for the reload — so the list never renders stale state
+    reload = "reload-sync(%s)" % list_cmd
+    binds = [
+        "enter:execute(%s _toggle %s {1})+%s+refresh-preview"
+        % (me, sf, reload),
+        "space:execute(%s _toggle %s {1})+%s+refresh-preview"
+        % (me, sf, reload),
+        "ctrl-n:execute(%s _note %s {1})+%s+refresh-preview"
+        % (me, sf, reload),
+        "ctrl-e:execute(%s _note_editor %s {1})+%s+refresh-preview"
+        % (me, sf, reload),
+        "ctrl-o:execute(%s _page %s {1})" % (me, sf),
+        "ctrl-r:execute(%s _page_report %s)" % (me, sf),
+        "ctrl-w:toggle-preview-wrap",
+        "ctrl-u:preview-half-page-up",
+        "ctrl-d:preview-half-page-down",
+    ]
+    cmd = [
+        "fzf",
+        "--ansi",
+        "--no-sort",
+        "--layout=reverse",  # prompt on top, oldest commit first, down = next
+        "--header-lines=1",
+        "--with-nth=2..",
+        "--prompt=review> ",
+        "--preview=%s _show %s {1}" % (me, sf),
+        "--preview-window=right,60%,wrap",
+    ] + ["--bind=%s" % b for b in binds]
+
+    proc = subprocess.run(cmd, input=render_list(sess),
+                          encoding="utf-8", errors="replace")
+    return proc.returncode
+
+
+def print_session_summary(sess):
+    done, total = progress(sess)
+    print("\n%d/%d reviewed · %s — session saved"
+          % (done, total, sess["range_display"]))
+    if done < total:
+        print("  resume:  commit-review")
+        print("  export:  commit-review export")
+
+
+def fallback_non_interactive(sess, path):
+    """No fzf available: show status and point at the scriptable commands."""
+    print("fzf not found; falling back to non-interactive mode.\n")
+    sys.stdout.write(render_status(sess))
+    print("\ncommands:")
+    print("  commit-review toggle <N|sha>    mark a commit reviewed/unreviewed")
+    print("  commit-review note <N|sha> ...  attach a note")
+    print("  commit-review check             run pre-review checks")
+    print("  git show <sha>                  view a commit")
+
+
+def pick_base(repo, head_rev="HEAD"):
+    """fzf branch picker for the review base. Returns the branch name or None."""
+    fmt = "%(refname:short)%09%(committerdate:relative)%09%(subject)"
+    out = git(repo, "for-each-ref", "--sort=-committerdate",
+              "--format=" + fmt, "refs/heads", "refs/remotes", check=False)
+    rows = [l for l in out.splitlines() if l.strip()]
+    if not rows:
+        return None
+    remotes = tuple(r.strip() + "/"
+                    for r in git(repo, "remote", check=False).split())
+    lines = []
+    for row in rows:
+        name, _, rest = row.partition("\t")
+        when, _, subject = rest.partition("\t")
+        remote = name.startswith(remotes) if remotes else False
+        display = name if not remote else A_DIM + name + A_RESET
+        lines.append("%s\t%s  %s%s  %s" % (name, display, A_DIM, when,
+                                           A_RESET + subject))
+    me = self_cmd()
+    cmd = [
+        "fzf", "--ansi", "--no-sort", "--layout=reverse",
+        "--delimiter=\t", "--with-nth=2..",
+        "--prompt=base> ",
+        "--header=review <base>..%s — preview shows the commits under review"
+        % head_rev,
+        "--preview=%s _preview_pick {1} %s" % (me, shlex.quote(head_rev)),
+        "--preview-window=right,60%",
+    ]
+    proc = subprocess.run(cmd, input="\n".join(lines) + "\n",
+                          stdout=subprocess.PIPE,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return None
+    picked = proc.stdout.strip().split("\t")[0]
+    return picked or None
+
+
+def cmd__preview_pick(branch, head_rev):
+    try:
+        repo = repo_root()
+    except SystemExit:
+        return
+    n = count_between(repo, branch, head_rev)
+    if n == 0:
+        print("no commits in %s..%s" % (branch, head_rev))
+        return
+    print("%s%d commit%s in %s..%s:%s\n"
+          % (A_BOLD, n, "" if n == 1 else "s", branch, head_rev, A_RESET))
+    log = git(repo, "log", "--color=always", "--oneline", "--decorate",
+              "--max-count=40", "%s..%s" % (branch, head_rev), check=False)
+    sys.stdout.write(log)
+    if n > 40:
+        print("… and %d more" % (n - 40))
+
+
+# ------------------------------------------------------------------------------
+# session resolution for the public commands
+# ------------------------------------------------------------------------------
+
+def explicit_range_session(args, repo):
+    """Resolve/create a session from --base/--head/RANGE. Never picks."""
+    no_merges = getattr(args, "no_merges", False)
+    if getattr(args, "base", None):
+        base_rev = args.base
+        head_rev = getattr(args, "head", None) or "HEAD"
+        base_sha = resolve_sha(repo, base_rev)
+        if not base_sha:
+            die("cannot resolve base '%s'" % base_rev)
+        head_sha = resolve_sha(repo, head_rev)
+        if not head_sha:
+            die("cannot resolve head '%s'" % head_rev)
+    elif getattr(args, "range", None):
+        base_rev, head_rev, base_sha, head_sha = parse_range(repo, args.range)
+    else:
+        return None, None
+
+    path = session_path(repo, base_sha, head_sha)
+    if os.path.exists(path) and not getattr(args, "new", False):
+        return load_session(path), path
+
+    commits = commits_between(repo, base_sha, head_sha, no_merges)
+    if not commits:
+        die("no commits in %s..%s" % (base_rev, head_rev))
+
+    head_ref = head_rev if head_rev != "HEAD" else current_branch(repo)
+
+    if getattr(args, "new", False) and os.path.exists(path):
+        sess = new_session(repo, base_rev, head_rev, base_sha, head_sha,
+                           commits, head_ref=head_ref)
+        save_session(sess, path)
+        print("reset session for %s..%s" % (base_rev, head_rev))
+        return sess, path
+
+    # branch simply advanced since last time? carry marks forward
+    sess, path2, adopted = adopt_forward_session(repo, base_sha, head_sha,
+                                                 commits)
+    if sess:
+        print("branch advanced: carried %d review marks forward from %s"
+              % (progress(sess)[0], adopted["head"][:7]))
+        return sess, path2
+
+    sess = new_session(repo, base_rev, head_rev, base_sha, head_sha, commits,
+                       head_ref=head_ref)
+    save_session(sess, path)
+    return sess, path
+
+
+def cmd_start(args):
+    repo = repo_root()
+
+    # --pick: choose the base branch interactively
+    if getattr(args, "pick", False):
+        if not have_fzf():
+            die("--pick requires fzf")
+        head_rev = getattr(args, "head", None) or "HEAD"
+        picked = pick_base(repo, head_rev)
+        if not picked:
+            sys.exit(130)
+        args.base = picked
+        args.range = None
+        sess, path = explicit_range_session(args, repo)
+    else:
+        sess, path = explicit_range_session(args, repo)
+
+    detected = None
+    if sess is None:
+        # no explicit range: resume the latest session unless --new
+        if not getattr(args, "new", False):
+            sess = latest_session(repo)
+            if sess:
+                path = sess["_path"]
+                done, total = progress(sess)
+                print("resuming %s — %d/%d reviewed"
+                      % (sess["range_display"], done, total))
+        if sess is None:
+            head_rev = getattr(args, "head", None) or "HEAD"
+            detected = detect_base(repo, head_rev)
+            if not detected:
+                if have_fzf() and sys.stdin.isatty():
+                    picked = pick_base(repo, head_rev)
+                    if not picked:
+                        sys.exit(130)
+                    args.base = picked
+                    sess, path = explicit_range_session(args, repo)
+                else:
+                    die("could not auto-detect a base branch; "
+                        "pass one explicitly, e.g. commit-review main")
+            else:
+                base_rev, source = detected
+                args.base = base_rev
+                sess, path = explicit_range_session(args, repo)
+                done, total = progress(sess)
+                print("base: %s (%s) · reviewing %s..%s — %d commits"
+                      % (base_rev, source, base_rev, head_rev, total))
+
+    remember_base(repo, sess["base_rev"])
+
+    if "checks" not in sess:
+        sess["checks"] = run_checks(sess)
+        save_session(sess, path)
+    counts = count_symbols(sess["checks"])
+    if any(counts[s] for s in "+?!"):
+        print("pre-review: %s — ^r in the checklist for the full report"
+              % checks_brief(sess["checks"]))
+
+    if not have_fzf():
+        fallback_non_interactive(sess, path)
+        return
+    run_checklist(sess, path)
+    print_session_summary(load_session(path))
+
+
+def session_for_read_command(args):
+    """Sessions for status/export/clear: explicit range or latest."""
+    repo = repo_root()
+    if getattr(args, "range", None):
+        base_rev, head_rev, base_sha, head_sha = parse_range(repo, args.range)
+        path = session_path(repo, base_sha, head_sha)
+        if not os.path.exists(path):
+            die("no session for %s (start it with: commit-review %s)"
+                % (args.range, args.range))
+        return load_session(path), path
+    sess = latest_session(repo)
+    if not sess:
+        die("no review sessions for this repo yet")
+    return sess, sess["_path"]
+
+
+def cmd_list(args):
+    repo = None
+    if not getattr(args, "all", False):
+        try:
+            repo = repo_root()
+        except SystemExit:
+            repo = None
+    sessions = find_sessions(repo)
+    if not sessions:
+        print("no review sessions" + (" for this repo" if repo else ""))
+        return
+    current_repo = None
+    for sess in sessions:
+        if sess["repo"] != current_repo:
+            current_repo = sess["repo"]
+            print("\n%s%s%s" % (BOLD, current_repo, RESET))
+        done, total = progress(sess)
+        stale = ""
+        try:
+            if is_stale(sess):
+                stale = "   %s[stale: branch moved]%s" % (DIM, RESET)
+        except Exception:
+            pass
+        note_count = sum(1 for c in sess["commits"]
+                         if sess["state"].get(c["sha"], {}).get("note"))
+        notes = " · %s%d notes%s" % (CYAN, note_count, RESET) if note_count else ""
+        print("  %-28s %3d/%-3d reviewed · %-9s%s%s"
+              % (sess["range_display"], done, total,
+                 human_age(sess.get("updated")), notes, stale))
+    print("\nresume with: commit-review <range>")
+
+
+def cmd_status(args):
+    sess, _ = session_for_read_command(args)
+    sys.stdout.write(render_status(sess))
+
+
+def cmd_export(args):
+    sess, _ = session_for_read_command(args)
+    fmt = args.format
+    if fmt == "markdown":
+        sys.stdout.write(export_markdown(sess))
+    elif fmt == "text":
+        sys.stdout.write(export_text(sess))
+    else:
+        sys.stdout.write(export_json(sess))
+
+
+def cmd_check(args):
+    sess, path = session_for_read_command(args)
+    if getattr(args, "refresh", False) or "checks" not in sess:
+        sess["checks"] = run_checks(sess)
+        save_session(sess, path)
+    sys.stdout.write(render_report(sess))
+    if count_symbols(sess["checks"])["!"]:
+        sys.exit(1)
+
+
+def cmd_clear(args):
+    repo = repo_root()
+    if getattr(args, "all", False):
+        sessions = find_sessions(repo)
+        if not sessions:
+            print("no sessions for this repo")
+            return
+        for sess in sessions:
+            os.unlink(sess["_path"])
+            print("removed %s" % sess["range_display"])
+        return
+    if not getattr(args, "range", None):
+        die("clear needs a range or --all")
+    base_rev, head_rev, base_sha, head_sha = parse_range(repo, args.range)
+    path = session_path(repo, base_sha, head_sha)
+    if not os.path.exists(path):
+        die("no session for %s" % args.range)
+    os.unlink(path)
+    print("removed session for %s..%s" % (base_rev, head_rev))
+
+
+def cmd_toggle(args):
+    sess, path = session_for_read_command(args)
+    sha = resolve_commit(sess, args.commit)
+    if not sha:
+        die("no commit '%s' in session %s" % (args.commit,
+                                              sess["range_display"]))
+    st = entry_state(sess, sha)
+    set_reviewed(sess, sha, not st.get("reviewed"))
+    save_session(sess, path)
+    state = "reviewed" if st["reviewed"] else "not reviewed"
+    print("%s %s — %s" % ("✔" if st["reviewed"] else "○", sha[:7], state))
+
+
+def cmd_note(args):
+    sess, path = session_for_read_command(args)
+    sha = resolve_commit(sess, args.commit)
+    if not sha:
+        die("no commit '%s' in session %s" % (args.commit,
+                                              sess["range_display"]))
+    if args.text:
+        note = " ".join(args.text)
+    else:
+        existing = sess["state"].get(sha, {}).get("note") or ""
+        note = tty_prompt("note (empty clears, ^C cancels): ",
+                          " ".join(existing.split()))
+        if note is None:
+            return
+    set_note(sess, sha, note.strip())
+    save_session(sess, path)
+    print("✎ %s — note %s" % (sha[:7], "saved" if note.strip() else "cleared"))
+
+
+# ------------------------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="commit-review",
+        description="Interactive per-commit review checklist for merge "
+                    "proposals.",
+        epilog="examples:\n"
+               "  commit-review main..HEAD     review a range\n"
+               "  commit-review main           shorthand for main..HEAD\n"
+               "  commit-review --pick         pick the base branch\n"
+               "  commit-review                resume / auto-detect\n"
+               "  commit-review export         markdown for MP comments\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version",
+                   version="commit-review " + __version__)
+    sub = p.add_subparsers(dest="cmd")
+
+    def add_range_args(sp):
+        sp.add_argument("range", nargs="?",
+                        help="A..B, A...B (merge-base), or bare A meaning "
+                             "A..HEAD")
+        sp.add_argument("--base", help="base branch/commit (head side "
+                                       "defaults to HEAD)")
+        sp.add_argument("--head", help="head branch/commit (default HEAD)")
+
+    sp = sub.add_parser("start", help="start or resume a review (default)")
+    add_range_args(sp)
+    sp.add_argument("--pick", action="store_true",
+                    help="choose the base branch with fzf")
+    sp.add_argument("--new", action="store_true",
+                    help="start fresh even if a session exists")
+    sp.add_argument("--no-merges", action="store_true",
+                    help="exclude merge commits from the checklist")
+    sp.set_defaults(func=cmd_start)
+
+    sp = sub.add_parser("list", help="list review sessions")
+    sp.add_argument("--all", action="store_true",
+                    help="show sessions for all repos")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("status", help="print the checklist and notes")
+    sp.add_argument("range", nargs="?", help="range of the session "
+                                             "(default: latest)")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("check", help="run/show pre-review checks")
+    sp.add_argument("range", nargs="?", help="range of the session "
+                                             "(default: latest)")
+    sp.add_argument("--refresh", action="store_true",
+                    help="re-run checks even if cached")
+    sp.set_defaults(func=cmd_check)
+
+    sp = sub.add_parser("export", help="export review for an MP comment")
+    sp.add_argument("range", nargs="?", help="range of the session "
+                                             "(default: latest)")
+    sp.add_argument("--format", choices=["markdown", "text", "json"],
+                    default="markdown")
+    sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("clear", help="discard review sessions")
+    sp.add_argument("range", nargs="?", help="range of the session to clear")
+    sp.add_argument("--all", action="store_true",
+                    help="clear all sessions for this repo")
+    sp.set_defaults(func=cmd_clear)
+
+    sp = sub.add_parser("toggle", help="toggle reviewed state of a commit")
+    sp.add_argument("commit", help="full/short sha or checklist number")
+    sp.add_argument("--range", help="session range (default: latest)")
+    sp.set_defaults(func=cmd_toggle)
+
+    sp = sub.add_parser("note", help="attach a note to a commit")
+    sp.add_argument("commit", help="full/short sha or checklist number")
+    sp.add_argument("text", nargs="*",
+                    help="note text (omit to edit interactively)")
+    sp.add_argument("--range", help="session range (default: latest)")
+    sp.set_defaults(func=cmd_note)
+    return p
+
+
+def main(argv):
+    argv = list(argv)
+
+    # hidden plumbing for fzf bindings: _list/_show/_toggle/_note/...
+    if argv and argv[0].startswith("_"):
+        name, rest = argv[0], argv[1:]
+        if name == "_list":
+            cmd__list(rest[0])
+        elif name == "_show":
+            cmd__show(rest[0], rest[1])
+        elif name == "_toggle":
+            cmd__toggle(rest[0], rest[1])
+        elif name == "_note":
+            cmd__note(rest[0], rest[1])
+        elif name == "_note_editor":
+            cmd__note_editor(rest[0], rest[1])
+        elif name == "_page":
+            cmd__page(rest[0], rest[1])
+        elif name == "_page_report":
+            cmd__page_report(rest[0])
+        elif name == "_preview_pick":
+            cmd__preview_pick(rest[0], rest[1] if len(rest) > 1 else "HEAD")
+        else:
+            die("unknown internal command %s" % name)
+        return
+
+    parser = build_parser()
+    known = {"start", "list", "status", "check", "export", "clear",
+             "toggle", "note"}
+    if not argv or (argv[0] not in known
+                    and argv[0] not in ("-h", "--help", "--version")):
+        argv = ["start"] + argv  # bare/bare-ish invocation == start ...
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -28,3 +28,4 @@ list:
 
 test:
 	@python3 tests/test_ppa_autopkgtest.py
+	@python3 tests/test_commit_review.py
