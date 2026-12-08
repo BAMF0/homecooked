@@ -1,29 +1,199 @@
 #!/usr/bin/env bash
 # ------------------------------------------------------------------------------
-# dev-container: Simple, persistent Ubuntu LXD development container manager
+# dev-container: Persistent Ubuntu packaging development environment
 # ------------------------------------------------------------------------------
 
 set -Eeuo pipefail
+
+# Prevent host Git environment from leaking into the container.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+unset GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 
 # ------------------------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------------------------
 
 DEFAULT_UBUNTU_SERIES="${DEFAULT_UBUNTU_SERIES:-resolute}"
-WORKSPACE="/workspace"
 
-APT_CACHE_PORT="${APT_CACHE_PORT:-3142}"
 APT_CACHE_ENABLED="${APT_CACHE_ENABLED:-true}"
+APT_CACHE_HTTPS="${APT_CACHE_HTTPS:-false}"
+APT_CACHE_PORT="${APT_CACHE_PORT:-3142}"
 LXD_BRIDGE="${LXD_BRIDGE:-lxdbr0}"
+
+GPG_FORWARD_ENABLED="${GPG_FORWARD_ENABLED:-true}"
+GPG_KEY_ID="${GPG_KEY_ID:-${DEBSIGN_KEYID:-}}"
+
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+HOST_USERNAME="$(id -un)"
+
+LP_USERNAME="${GITUBUNTU_LPUSER:-$(
+    git config --global --get gitubuntu.lpuser 2>/dev/null || true
+)}"
+
+HOST_FULLNAME="${DEBFULLNAME:-$(
+    git config --global --get user.name 2>/dev/null || true
+)}"
+
+HOST_EMAIL="${DEBEMAIL:-$(
+    git config --global --get user.email 2>/dev/null || true
+)}"
+
+DEV_USER="$HOST_USERNAME"
+DEV_HOME=""
+WORKSPACE=""
+ARTIFACT_CHANGES=""
+
+TOOLCHAIN_VERSION="4"
+TOOLCHAIN_MARKER="/var/lib/dev-container/toolchain-v${TOOLCHAIN_VERSION}"
+
+# ------------------------------------------------------------------------------
+# Development Packages
+# ------------------------------------------------------------------------------
+
+DEV_PACKAGES=(
+    git
+    git-ubuntu
+    git-buildpackage
+    pristine-tar
+
+    ubuntu-dev-tools
+    devscripts
+    build-essential
+    fakeroot
+    dpkg-dev
+    debhelper
+    dh-python
+    equivs
+
+    lintian
+    sbuild
+    autopkgtest
+    piuparts
+    quilt
+
+    gnupg
+    debsigs
+    debsig-verify
+
+    ca-certificates
+    software-properties-common
+    eatmydata
+    python3
+    python3-venv
+    curl
+    wget
+    openssh-client
+    vim-tiny
+    less
+    sudo
+)
 
 # ------------------------------------------------------------------------------
 # Project Identity
 # ------------------------------------------------------------------------------
 
-SERIES="${1:-$DEFAULT_UBUNTU_SERIES}"
 PROJECT_DIR="$(pwd -P)"
 PROJECT_NAME="$(basename "$PROJECT_DIR")"
-CONTAINER="dev-${PROJECT_NAME}-${SERIES}"
+
+SAFE_PROJECT_NAME="$(
+    printf '%s' "$PROJECT_NAME" |
+        tr '[:upper:]' '[:lower:]' |
+        tr -cd 'a-z0-9-'
+)"
+
+[[ -n "$SAFE_PROJECT_NAME" ]] || {
+    echo "[ERROR] Invalid project name." >&2
+    exit 1
+}
+
+SERIES="$DEFAULT_UBUNTU_SERIES"
+MODE="shell"
+
+DO_EXPORT_ORIG=false
+DO_BUILD_DEP=false
+
+# ------------------------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------------------------
+
+SERIES_SET=false
+
+while (($#)); do
+    case "$1" in
+        shell)
+            MODE="shell"
+            ;;
+        build)
+            MODE="build"
+            ;;
+        source)
+            MODE="source"
+            ;;
+        prepare|--prepare)
+            MODE="shell"
+            DO_EXPORT_ORIG=true
+            DO_BUILD_DEP=true
+            ;;
+        export-orig|--export-orig)
+            DO_EXPORT_ORIG=true
+            ;;
+        build-dep|--build-dep)
+            DO_BUILD_DEP=true
+            ;;
+        --help|-h)
+            cat <<EOF
+Usage: dev-container [COMMAND] [UBUNTU_SERIES] [OPTIONS]
+
+Commands:
+  shell           Open development shell (default)
+  build           Build binary packages
+  source          Build signed source packages
+  prepare         Export upstream tarball and install Build-Depends
+  export-orig     Export upstream tarball
+  build-dep       Install project Build-Depends
+
+Options:
+  --help          Display this help
+
+Examples:
+  dev-container
+  dev-container shell
+  dev-container tenacious
+  dev-container build
+  dev-container source
+  dev-container source tenacious
+  dev-container tenacious source
+  dev-container --prepare
+  dev-container tenacious --prepare
+EOF
+            exit 0
+            ;;
+        -*)
+            echo "[ERROR] Unknown option: $1" >&2
+            exit 1
+            ;;
+        *)
+            if [[ "$SERIES_SET" == false ]]; then
+                SERIES="$1"
+                SERIES_SET=true
+            else
+                echo "[ERROR] Unexpected argument: $1" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    shift
+done
+
+[[ "$SERIES" =~ ^[a-z][a-z0-9-]*$ ]] ||
+    { echo "[ERROR] Invalid Ubuntu series: '$SERIES'" >&2; exit 1; }
+
+CONTAINER="dev-${SAFE_PROJECT_NAME}-${SERIES}"
+
+ARTIFACT_DIR="${PROJECT_DIR}/../${PROJECT_NAME}-artifacts/${SERIES}"
 
 # ------------------------------------------------------------------------------
 # Helpers
@@ -53,21 +223,35 @@ wait_for_container() {
         fi
 
         sleep 1
-        ((retries--))
+        retries=$((retries - 1))
     done
 
     error "Container '$CONTAINER' failed to become ready."
 }
 
-add_workspace_device() {
-    lxc config device add "$CONTAINER" project-src disk \
-        source="$PROJECT_DIR" path="$WORKSPACE" shift=true 2>/dev/null ||
-    lxc config device add "$CONTAINER" project-src disk \
-        source="$PROJECT_DIR" path="$WORKSPACE"
+# Execute commands as the development user.
+dev_exec() {
+    local script="$1"
+    shift
+
+    lxc exec "$CONTAINER" --cwd="$DEV_HOME" -- \
+        runuser -u "$DEV_USER" -- \
+        env \
+            -u GIT_DIR \
+            -u GIT_WORK_TREE \
+            -u GIT_COMMON_DIR \
+            -u GIT_INDEX_FILE \
+            -u GIT_CONFIG \
+            -u GIT_CONFIG_GLOBAL \
+            -u GIT_CONFIG_SYSTEM \
+            -u GIT_CONFIG_COUNT \
+            -u GIT_CONFIG_PARAMETERS \
+            HOME="$DEV_HOME" \
+            bash -c "$script" bash "$@"
 }
 
 # ------------------------------------------------------------------------------
-# APT Cache Configuration
+# APT Cache
 # ------------------------------------------------------------------------------
 
 configure_apt_cache() {
@@ -77,7 +261,7 @@ configure_apt_cache() {
 
     gateway=$(
         lxc network get "$LXD_BRIDGE" ipv4.address 2>/dev/null |
-        cut -d/ -f1
+            cut -d/ -f1
     )
 
     if [[ -z "$gateway" ]]; then
@@ -88,32 +272,478 @@ configure_apt_cache() {
     log "Configuring APT cache at ${gateway}:${APT_CACHE_PORT}..."
 
     local proxy_config
+
     proxy_config="Acquire::http::Proxy \"http://${gateway}:${APT_CACHE_PORT}\";"
 
-    if ! lxc exec "$CONTAINER" -- sh -c \
+    if [[ "$APT_CACHE_HTTPS" == "true" ]]; then
+        proxy_config+="
+Acquire::https::Proxy \"http://${gateway}:${APT_CACHE_PORT}\";"
+    fi
+
+    lxc exec "$CONTAINER" -- sh -c \
         'mkdir -p /etc/apt/apt.conf.d &&
          printf "%s\n" "$1" > /etc/apt/apt.conf.d/01proxy' \
-        sh "$proxy_config"; then
+        sh "$proxy_config" ||
         warn "Failed to configure APT cache."
-    fi
 }
 
 # ------------------------------------------------------------------------------
-# Validation
+# Source Repositories
 # ------------------------------------------------------------------------------
 
-[[ "$SERIES" =~ ^[a-z][a-z0-9-]*$ ]] ||
-    error "Invalid Ubuntu series: '$SERIES'"
+enable_source_repositories() {
+    log "Enabling deb-src repositories..."
 
-command -v lxc >/dev/null 2>&1 ||
-    error "LXC client not found."
+    lxc exec "$CONTAINER" -- bash -c '
+        shopt -s nullglob
 
-[[ -d "$PROJECT_DIR" ]] ||
-    error "Project directory does not exist."
+        for file in /etc/apt/sources.list.d/*.sources; do
+            sed -i -E \
+                "/^Types:/ {
+                    /(^|[[:space:]])deb-src([[:space:]]|$)/! s/$/ deb-src/
+                }" "$file"
+        done
+
+        for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+            [[ -f "$file" ]] || continue
+
+            sed -i -E \
+                "s/^#[[:space:]]*(deb-src[[:space:]])/\\1/" "$file"
+        done
+    '
+}
+
+# ------------------------------------------------------------------------------
+# Development Toolchain
+# ------------------------------------------------------------------------------
+
+ensure_dev_toolchain() {
+    if lxc exec "$CONTAINER" -- test -f "$TOOLCHAIN_MARKER"; then
+        log "Development toolchain already installed."
+        return 0
+    fi
+
+    log "Installing Ubuntu packaging development toolchain..."
+
+    lxc exec "$CONTAINER" -- apt-get update
+
+    lxc exec "$CONTAINER" -- env DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y software-properties-common
+
+    lxc exec "$CONTAINER" -- add-apt-repository -y universe
+
+    enable_source_repositories
+
+    lxc exec "$CONTAINER" -- apt-get update
+
+    # dput and dput-ng conflict. Prefer dput-ng.
+    if lxc exec "$CONTAINER" -- dpkg-query -W \
+        -f='${Status}' dput 2>/dev/null |
+        grep -q 'install ok installed'; then
+
+        log "Removing conflicting dput package..."
+        lxc exec "$CONTAINER" -- apt-get remove -y dput
+    fi
+
+    lxc exec "$CONTAINER" -- env DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y --no-install-recommends \
+        "${DEV_PACKAGES[@]}"
+
+    lxc exec "$CONTAINER" -- sh -c \
+        'mkdir -p /var/lib/dev-container &&
+         touch "$1"' \
+        sh "$TOOLCHAIN_MARKER"
+
+    log "Development toolchain installed."
+}
+
+# ------------------------------------------------------------------------------
+# Development User
+# ------------------------------------------------------------------------------
+
+ensure_dev_user() {
+    log "Configuring development user..."
+
+    local existing_group
+    local existing_user
+
+    existing_group=$(
+        lxc exec "$CONTAINER" -- getent group "$HOST_GID" |
+            cut -d: -f1 || true
+    )
+
+    if [[ -z "$existing_group" ]]; then
+        existing_group="hostgrp${HOST_GID}"
+
+        lxc exec "$CONTAINER" -- groupadd \
+            --gid "$HOST_GID" "$existing_group"
+    fi
+
+    existing_user=$(
+        lxc exec "$CONTAINER" -- getent passwd "$HOST_UID" |
+            cut -d: -f1 || true
+    )
+
+    if [[ -n "$existing_user" ]]; then
+        DEV_USER="$existing_user"
+    else
+        if lxc exec "$CONTAINER" -- id "$DEV_USER" >/dev/null 2>&1; then
+            DEV_USER="dev-${HOST_UID}"
+        fi
+
+        lxc exec "$CONTAINER" -- useradd \
+            --uid "$HOST_UID" \
+            --gid "$HOST_GID" \
+            --create-home \
+            --shell /bin/bash \
+            "$DEV_USER"
+    fi
+
+    lxc exec "$CONTAINER" -- usermod \
+        --gid "$HOST_GID" "$DEV_USER"
+
+    lxc exec "$CONTAINER" -- usermod \
+        --append --groups sudo "$DEV_USER"
+
+    DEV_HOME=$(
+        lxc exec "$CONTAINER" -- getent passwd "$DEV_USER" |
+            cut -d: -f6
+    )
+
+    [[ -n "$DEV_HOME" ]] ||
+        error "Unable to determine development user's home directory."
+
+    lxc exec "$CONTAINER" -- install -d \
+        -o "$HOST_UID" -g "$HOST_GID" -m 755 "$DEV_HOME"
+
+    WORKSPACE="${DEV_HOME}/workspace"
+
+    lxc exec "$CONTAINER" -- install -d \
+        -o "$HOST_UID" -g "$HOST_GID" -m 755 "$WORKSPACE"
+
+    log "Development user: $DEV_USER ($HOST_UID:$HOST_GID)"
+    log "Development home: $DEV_HOME"
+    log "Workspace: $WORKSPACE"
+}
+
+# ------------------------------------------------------------------------------
+# Git Identity
+# ------------------------------------------------------------------------------
+
+configure_git_identity() {
+    log "Configuring Git identity..."
+
+    dev_exec '
+        if [[ -n "$1" ]]; then
+            git config --global user.name "$1"
+        fi
+
+        if [[ -n "$2" ]]; then
+            git config --global user.email "$2"
+        fi
+
+        if [[ -n "$3" ]]; then
+            git config --global gitubuntu.lpuser "$3"
+        fi
+    ' "$HOST_FULLNAME" "$HOST_EMAIL" "$LP_USERNAME"
+
+    log "Git identity configured."
+}
+
+# ------------------------------------------------------------------------------
+# GPG Agent Forwarding
+# ------------------------------------------------------------------------------
+
+configure_gpg_agent() {
+    [[ "$GPG_FORWARD_ENABLED" == "true" ]] || return 0
+
+    command -v gpgconf >/dev/null 2>&1 || {
+        warn "Host GPG unavailable. Skipping forwarding."
+        return 0
+    }
+
+    gpgconf --launch gpg-agent
+
+    local host_socket
+    host_socket="$(gpgconf --list-dir agent-extra-socket)"
+
+    [[ -S "$host_socket" ]] || {
+        warn "Host GPG extra socket unavailable."
+        return 0
+    }
+
+    if [[ -z "$GPG_KEY_ID" ]]; then
+        local secret_keys=()
+
+        mapfile -t secret_keys < <(
+            gpg --list-secret-keys --with-colons 2>/dev/null |
+                awk -F: '
+                    $1 == "sec" { want_fpr=1; next }
+                    want_fpr && $1 == "fpr" {
+                        print $10
+                        want_fpr=0
+                    }
+                '
+        )
+
+        if (( ${#secret_keys[@]} == 1 )); then
+            GPG_KEY_ID="${secret_keys[0]}"
+        fi
+    fi
+
+    if [[ -n "$GPG_KEY_ID" ]]; then
+        local public_key
+
+        public_key="$(gpg --armor --export "$GPG_KEY_ID")"
+
+        [[ -n "$public_key" ]] ||
+            error "Unable to export public GPG key."
+
+        printf '%s\n' "$public_key" |
+            dev_exec 'gpg --batch --import'
+    fi
+
+    lxc exec "$CONTAINER" -- install -d \
+        -o "$HOST_UID" -g "$HOST_GID" -m 700 \
+        "$DEV_HOME/.gnupg"
+
+    lxc config device remove "$CONTAINER" gpg-agent \
+        >/dev/null 2>&1 || true
+
+    log "Forwarding host GPG agent..."
+
+    lxc config device add "$CONTAINER" gpg-agent proxy \
+        bind=instance \
+        listen="unix:${DEV_HOME}/.gnupg/S.gpg-agent" \
+        connect="unix:${host_socket}" \
+        uid="$HOST_UID" \
+        gid="$HOST_GID" \
+        mode=0600 ||
+        warn "Unable to configure GPG agent forwarding."
+
+    log "GPG forwarding configured."
+}
+
+# ------------------------------------------------------------------------------
+# Workspace Mount
+# ------------------------------------------------------------------------------
+
+ensure_workspace_mount() {
+    local current_source
+
+    current_source=$(
+        lxc config device get "$CONTAINER" project-src source \
+            2>/dev/null || true
+    )
+
+    if [[ "$current_source" != "$PROJECT_DIR" ]]; then
+        log "Configuring workspace mount..."
+
+        if [[ -n "$current_source" ]]; then
+            lxc config device remove "$CONTAINER" project-src
+        fi
+
+        lxc config device add "$CONTAINER" project-src disk \
+            source="$PROJECT_DIR" \
+            path="$WORKSPACE" \
+            shift=true 2>/dev/null ||
+        lxc config device add "$CONTAINER" project-src disk \
+            source="$PROJECT_DIR" \
+            path="$WORKSPACE" ||
+            error "Failed to configure workspace mount."
+    fi
+
+    lxc exec "$CONTAINER" -- test -d "$WORKSPACE" ||
+        error "Workspace mount verification failed."
+}
+
+# ------------------------------------------------------------------------------
+# Upstream Tarball
+# ------------------------------------------------------------------------------
+
+export_orig() {
+    log "Generating upstream source tarball..."
+
+    [[ -f "$PROJECT_DIR/debian/control" ]] ||
+        error "No debian/control found."
+
+    [[ -n "$LP_USERNAME" ]] ||
+        error "Configure gitubuntu.lpuser on the host first."
+
+    dev_exec '
+        cd "$1"
+        git ubuntu export-orig
+    ' "$WORKSPACE" ||
+        error "git ubuntu export-orig failed."
+
+    log "Upstream tarball exported."
+}
+
+# ------------------------------------------------------------------------------
+# Build Dependencies
+# ------------------------------------------------------------------------------
+
+install_build_dependencies() {
+    log "Installing project build dependencies..."
+
+    [[ -f "$PROJECT_DIR/debian/control" ]] ||
+        error "No debian/control found."
+
+    enable_source_repositories
+
+    lxc exec "$CONTAINER" -- apt-get update
+
+    lxc exec "$CONTAINER" -- bash -c \
+        'cd "$1" && apt-get build-dep -y .' \
+        bash "$WORKSPACE" ||
+        error "Failed to install project build dependencies."
+
+    log "Project build dependencies installed."
+}
+
+# ------------------------------------------------------------------------------
+# Artifact Collection
+# ------------------------------------------------------------------------------
+
+collect_artifacts() {
+    local source_package
+    local source_version
+    local artifacts
+    local file
+    local target
+
+    source_package=$(
+        lxc exec "$CONTAINER" -- \
+            dpkg-parsechangelog \
+            --file "$WORKSPACE/debian/changelog" \
+            -S Source
+    )
+
+    source_version=$(
+        lxc exec "$CONTAINER" -- \
+            dpkg-parsechangelog \
+            --file "$WORKSPACE/debian/changelog" \
+            -S Version
+    )
+
+    mkdir -p "$ARTIFACT_DIR"
+
+    log "Collecting build artifacts..."
+
+    artifacts=$(
+        lxc exec "$CONTAINER" -- find "$DEV_HOME" \
+            -maxdepth 1 \
+            \( -type f -o -type l \) \
+            -name "${source_package}_*" \
+            -printf '%f\n'
+    )
+
+    if [[ -z "$artifacts" ]]; then
+        warn "No build artifacts found."
+        return 0
+    fi
+
+    # Read from fd 3: lxc exec inside the loop would otherwise drain stdin.
+    while IFS= read -r file <&3; do
+        [[ -n "$file" ]] || continue
+
+        log "Pulling $file"
+
+        if lxc exec "$CONTAINER" -- test -L "$DEV_HOME/$file"; then
+            target=$(lxc exec "$CONTAINER" -- readlink -f "$DEV_HOME/$file")
+
+            lxc file pull "$CONTAINER$target" "$ARTIFACT_DIR/$file" ||
+                error "Failed to retrieve artifact: $file"
+        else
+            lxc file pull \
+                "$CONTAINER/$DEV_HOME/$file" \
+                "$ARTIFACT_DIR/" ||
+                error "Failed to retrieve artifact: $file"
+        fi
+
+        case "$file" in
+            "${source_package}_${source_version}_"*.changes)
+                ARTIFACT_CHANGES="$ARTIFACT_DIR/$file"
+                ;;
+        esac
+
+    done 3<<< "$artifacts"
+
+    log "Artifacts available in: $ARTIFACT_DIR"
+}
+
+# ------------------------------------------------------------------------------
+# Artifact Signing (host side)
+# ------------------------------------------------------------------------------
+
+sign_artifacts() {
+    command -v debsign >/dev/null 2>&1 ||
+        error "debsign not found on host (install devscripts)."
+
+    if [[ -z "${ARTIFACT_CHANGES:-}" || ! -f "$ARTIFACT_CHANGES" ]]; then
+        warn "No .changes file found to sign."
+        return 0
+    fi
+
+    log "Signing $(basename "$ARTIFACT_CHANGES") on the host..."
+
+    if [[ -n "$GPG_KEY_ID" ]]; then
+        debsign -k "$GPG_KEY_ID" "$ARTIFACT_CHANGES" ||
+            error "Failed to sign $ARTIFACT_CHANGES."
+    else
+        debsign "$ARTIFACT_CHANGES" ||
+            error "Failed to sign $ARTIFACT_CHANGES."
+    fi
+
+    log "Artifacts signed."
+}
+
+# ------------------------------------------------------------------------------
+# Binary Package Build
+# ------------------------------------------------------------------------------
+
+build_binary() {
+    log "Building binary packages..."
+
+    dev_exec '
+        cd "$1"
+        dpkg-buildpackage -b -us -uc
+    ' "$WORKSPACE" ||
+        error "Binary package build failed."
+
+    collect_artifacts
+    sign_artifacts
+
+    log "Binary package build completed."
+}
+
+# ------------------------------------------------------------------------------
+# Signed Source Package Build
+# ------------------------------------------------------------------------------
+
+build_source() {
+    log "Building source package..."
+
+    export_orig
+
+    dev_exec '
+        cd "$1"
+        dpkg-buildpackage -S -sa -us -uc
+    ' "$WORKSPACE" ||
+        error "Source package build failed."
+
+    collect_artifacts
+    sign_artifacts
+
+    log "Signed source package build completed."
+}
 
 # ------------------------------------------------------------------------------
 # Container Provisioning
 # ------------------------------------------------------------------------------
+
+command -v lxc >/dev/null 2>&1 ||
+    error "LXC client not found."
 
 if ! lxc info "$CONTAINER" >/dev/null 2>&1; then
     log "Creating container '$CONTAINER' (Ubuntu $SERIES)..."
@@ -126,35 +756,9 @@ if ! lxc info "$CONTAINER" >/dev/null 2>&1; then
     fi
 
     wait_for_container
-
-    log "Mounting '$PROJECT_DIR' at '$WORKSPACE'..."
-
-    add_workspace_device ||
-        error "Failed to configure workspace mount."
-
 else
-    log "Reusing existing container '$CONTAINER'."
-
-    # Update workspace mount if project directory changed.
-    CURRENT_SOURCE=$(
-        lxc config device get "$CONTAINER" project-src source 2>/dev/null || true
-    )
-
-    if [[ "$CURRENT_SOURCE" != "$PROJECT_DIR" ]]; then
-        log "Updating workspace mount..."
-
-        if [[ -n "$CURRENT_SOURCE" ]]; then
-            lxc config device remove "$CONTAINER" project-src
-        fi
-
-        add_workspace_device ||
-            error "Failed to update workspace mount."
-    fi
+    log "Reusing container '$CONTAINER'."
 fi
-
-# ------------------------------------------------------------------------------
-# Container Startup
-# ------------------------------------------------------------------------------
 
 STATUS=$(lxc info "$CONTAINER" | awk '/^Status:/ {print $2}')
 
@@ -165,19 +769,60 @@ if [[ "$STATUS" != "RUNNING" ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# APT Cache
+# Environment Provisioning
 # ------------------------------------------------------------------------------
 
 configure_apt_cache
+ensure_dev_toolchain
+ensure_dev_user
+ensure_workspace_mount
+configure_git_identity
+configure_gpg_agent
 
 # ------------------------------------------------------------------------------
-# Interactive Shell
+# Optional Preparation
 # ------------------------------------------------------------------------------
 
-log "Entering '$CONTAINER'..."
+if [[ "$DO_EXPORT_ORIG" == true ]]; then
+    export_orig
+fi
+
+if [[ "$DO_BUILD_DEP" == true ]]; then
+    install_build_dependencies
+fi
+
+# ------------------------------------------------------------------------------
+# Command Dispatcher
+# ------------------------------------------------------------------------------
+
+log "Development environment ready."
+log "Container:     $CONTAINER"
 log "Ubuntu series: $SERIES"
 log "Project:       $PROJECT_DIR"
 log "Workspace:     $WORKSPACE"
+log "User:          $DEV_USER"
+log "Launchpad:     ${LP_USERNAME:-not configured}"
 
-exec lxc exec "$CONTAINER" -- bash -c \
-    'cd /workspace && exec bash -l'
+case "$MODE" in
+    shell)
+        log "Opening development shell..."
+
+        exec lxc exec "$CONTAINER" --mode=interactive -- \
+            runuser -u "$DEV_USER" -- \
+            bash -c 'cd "$1" && exec bash -l' \
+            bash "$WORKSPACE"
+        ;;
+
+    build)
+        build_binary
+        ;;
+
+    source)
+        build_source
+        ;;
+
+    *)
+        error "Unknown execution mode: $MODE"
+        ;;
+esac
+
