@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# ------------------------------------------------------------------------------
+# dev-container: Simple, persistent Ubuntu LXD development container manager
+# ------------------------------------------------------------------------------
+
+set -Eeuo pipefail
+
+# ------------------------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------------------------
+
+DEFAULT_UBUNTU_SERIES="${DEFAULT_UBUNTU_SERIES:-resolute}"
+WORKSPACE="/workspace"
+
+APT_CACHE_PORT="${APT_CACHE_PORT:-3142}"
+APT_CACHE_ENABLED="${APT_CACHE_ENABLED:-true}"
+LXD_BRIDGE="${LXD_BRIDGE:-lxdbr0}"
+
+# ------------------------------------------------------------------------------
+# Project Identity
+# ------------------------------------------------------------------------------
+
+SERIES="${1:-$DEFAULT_UBUNTU_SERIES}"
+PROJECT_DIR="$(pwd -P)"
+PROJECT_NAME="$(basename "$PROJECT_DIR")"
+CONTAINER="dev-${PROJECT_NAME}-${SERIES}"
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+log() {
+    echo "[INFO] $*"
+}
+
+warn() {
+    echo "[WARN] $*" >&2
+}
+
+error() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+wait_for_container() {
+    local retries=30
+
+    log "Waiting for container readiness..."
+
+    while (( retries > 0 )); do
+        if lxc exec "$CONTAINER" -- true >/dev/null 2>&1; then
+            return 0
+        fi
+
+        sleep 1
+        ((retries--))
+    done
+
+    error "Container '$CONTAINER' failed to become ready."
+}
+
+add_workspace_device() {
+    lxc config device add "$CONTAINER" project-src disk \
+        source="$PROJECT_DIR" path="$WORKSPACE" shift=true 2>/dev/null ||
+    lxc config device add "$CONTAINER" project-src disk \
+        source="$PROJECT_DIR" path="$WORKSPACE"
+}
+
+# ------------------------------------------------------------------------------
+# APT Cache Configuration
+# ------------------------------------------------------------------------------
+
+configure_apt_cache() {
+    [[ "$APT_CACHE_ENABLED" == "true" ]] || return 0
+
+    local gateway
+
+    gateway=$(
+        lxc network get "$LXD_BRIDGE" ipv4.address 2>/dev/null |
+        cut -d/ -f1
+    )
+
+    if [[ -z "$gateway" ]]; then
+        warn "Unable to determine LXD bridge address. Skipping APT cache."
+        return 0
+    fi
+
+    log "Configuring APT cache at ${gateway}:${APT_CACHE_PORT}..."
+
+    local proxy_config
+    proxy_config="Acquire::http::Proxy \"http://${gateway}:${APT_CACHE_PORT}\";"
+
+    if ! lxc exec "$CONTAINER" -- sh -c \
+        'mkdir -p /etc/apt/apt.conf.d &&
+         printf "%s\n" "$1" > /etc/apt/apt.conf.d/01proxy' \
+        sh "$proxy_config"; then
+        warn "Failed to configure APT cache."
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Validation
+# ------------------------------------------------------------------------------
+
+[[ "$SERIES" =~ ^[a-z][a-z0-9-]*$ ]] ||
+    error "Invalid Ubuntu series: '$SERIES'"
+
+command -v lxc >/dev/null 2>&1 ||
+    error "LXC client not found."
+
+[[ -d "$PROJECT_DIR" ]] ||
+    error "Project directory does not exist."
+
+# ------------------------------------------------------------------------------
+# Container Provisioning
+# ------------------------------------------------------------------------------
+
+if ! lxc info "$CONTAINER" >/dev/null 2>&1; then
+    log "Creating container '$CONTAINER' (Ubuntu $SERIES)..."
+
+    if ! lxc launch "ubuntu:${SERIES}" "$CONTAINER" 2>/dev/null; then
+        log "Trying ubuntu-daily remote..."
+
+        lxc launch "ubuntu-daily:${SERIES}" "$CONTAINER" ||
+            error "Unable to launch Ubuntu image '$SERIES'."
+    fi
+
+    wait_for_container
+
+    log "Mounting '$PROJECT_DIR' at '$WORKSPACE'..."
+
+    add_workspace_device ||
+        error "Failed to configure workspace mount."
+
+else
+    log "Reusing existing container '$CONTAINER'."
+
+    # Update workspace mount if project directory changed.
+    CURRENT_SOURCE=$(
+        lxc config device get "$CONTAINER" project-src source 2>/dev/null || true
+    )
+
+    if [[ "$CURRENT_SOURCE" != "$PROJECT_DIR" ]]; then
+        log "Updating workspace mount..."
+
+        if [[ -n "$CURRENT_SOURCE" ]]; then
+            lxc config device remove "$CONTAINER" project-src
+        fi
+
+        add_workspace_device ||
+            error "Failed to update workspace mount."
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# Container Startup
+# ------------------------------------------------------------------------------
+
+STATUS=$(lxc info "$CONTAINER" | awk '/^Status:/ {print $2}')
+
+if [[ "$STATUS" != "RUNNING" ]]; then
+    log "Starting container '$CONTAINER'..."
+    lxc start "$CONTAINER"
+    wait_for_container
+fi
+
+# ------------------------------------------------------------------------------
+# APT Cache
+# ------------------------------------------------------------------------------
+
+configure_apt_cache
+
+# ------------------------------------------------------------------------------
+# Interactive Shell
+# ------------------------------------------------------------------------------
+
+log "Entering '$CONTAINER'..."
+log "Ubuntu series: $SERIES"
+log "Project:       $PROJECT_DIR"
+log "Workspace:     $WORKSPACE"
+
+exec lxc exec "$CONTAINER" -- bash -c \
+    'cd /workspace && exec bash -l'
