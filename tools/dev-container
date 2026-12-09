@@ -12,18 +12,206 @@ unset GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
 unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 
 # ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+log() {
+    echo "[INFO] $*"
+}
+
+warn() {
+    echo "[WARN] $*" >&2
+}
+
+error() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+# ------------------------------------------------------------------------------
+# Usage
+# ------------------------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Usage: dev-container [COMMAND] [UBUNTU_SERIES] [OPTIONS]
+
+Commands:
+  shell           Open development shell (default)
+  build           Build binary packages
+  source          Build signed source packages
+  prepare         Export upstream tarball and install Build-Depends
+  export-orig     Export upstream tarball
+  build-dep       Install project Build-Depends
+  exec            Run a command in the workspace (exec [SERIES] -- CMD [ARGS...])
+  list            List project containers and artifact directories
+  status          Show resolved configuration and container status
+  destroy         Delete a container (destroy [SERIES] or destroy --all)
+  clean           Remove artifact directories (clean [SERIES] or clean --all)
+  config          Show resolved configuration (config edit opens the file)
+
+Options:
+  --series NAME   Set Ubuntu series (alternative to positional series)
+  --all           Act on all series (destroy and clean only)
+  -y, --yes       Assume yes for confirmations
+  --              Separate the exec command from its arguments
+  --help          Display this help
+
+Configuration:
+  File: ${XDG_CONFIG_HOME:-$HOME/.config}/dev-container/config
+  Format: key=value. Precedence: config file < environment < command line.
+  Keys: series, bridge, apt_cache_enabled, apt_cache_https, apt_cache_port,
+        gpg_forward_enabled, gpg_key_id, lp_user, ppa, cpus, memory
+  Environment: DEFAULT_UBUNTU_SERIES, LXD_BRIDGE, APT_CACHE_ENABLED,
+        APT_CACHE_HTTPS, APT_CACHE_PORT, GPG_FORWARD_ENABLED, GPG_KEY_ID,
+        DEBSIGN_KEYID, GITUBUNTU_LPUSER, DEBFULLNAME, DEBEMAIL
+
+Examples:
+  dev-container
+  dev-container shell
+  dev-container tenacious
+  dev-container build
+  dev-container source
+  dev-container source tenacious
+  dev-container tenacious source
+  dev-container --prepare
+  dev-container tenacious --prepare
+  dev-container exec tenacious -- uname -a
+  dev-container list
+  dev-container status tenacious
+  dev-container destroy tenacious
+  dev-container clean --all -y
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Configuration File
+# ------------------------------------------------------------------------------
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dev-container/config"
+
+CONFIG_SERIES=""
+CONFIG_BRIDGE=""
+CONFIG_APT_CACHE_ENABLED=""
+CONFIG_APT_CACHE_HTTPS=""
+CONFIG_APT_CACHE_PORT=""
+CONFIG_GPG_FORWARD_ENABLED=""
+CONFIG_GPG_KEY_ID=""
+CONFIG_LP_USER=""
+CONFIG_PPA=""
+CONFIG_CPUS=""
+CONFIG_MEMORY=""
+
+# Read a simple key=value config file. The contents are never sourced or
+# evaluated; malformed or unknown lines produce a warning and are skipped.
+load_config() {
+    [[ -f "$CONFIG_FILE" ]] || return 0
+
+    local lineno=0
+    local line
+    local key
+    local value
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((lineno++)) || true
+
+        # Trim leading and trailing whitespace.
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+
+        # Skip empty lines and comments.
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+
+        if [[ "$line" != *=* ]]; then
+            warn "Ignoring malformed config line $lineno (expected key=value)."
+            continue
+        fi
+
+        key="${line%%=*}"
+        value="${line#*=}"
+
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+
+        case "$key" in
+            series)
+                CONFIG_SERIES="$value"
+                ;;
+            bridge)
+                CONFIG_BRIDGE="$value"
+                ;;
+            gpg_key_id)
+                CONFIG_GPG_KEY_ID="$value"
+                ;;
+            lp_user)
+                CONFIG_LP_USER="$value"
+                ;;
+            ppa)
+                CONFIG_PPA="$value"
+                ;;
+            cpus)
+                CONFIG_CPUS="$value"
+                ;;
+            memory)
+                CONFIG_MEMORY="$value"
+                ;;
+            apt_cache_enabled|apt_cache_https|gpg_forward_enabled)
+                case "${value,,}" in
+                    true|false)
+                        case "$key" in
+                            apt_cache_enabled)
+                                CONFIG_APT_CACHE_ENABLED="${value,,}"
+                                ;;
+                            apt_cache_https)
+                                CONFIG_APT_CACHE_HTTPS="${value,,}"
+                                ;;
+                            gpg_forward_enabled)
+                                CONFIG_GPG_FORWARD_ENABLED="${value,,}"
+                                ;;
+                        esac
+                        ;;
+                    *)
+                        warn "Ignoring config line $lineno: '$key' expects true or false."
+                        ;;
+                esac
+                ;;
+            apt_cache_port)
+                if [[ "$value" =~ ^[0-9]+$ ]]; then
+                    CONFIG_APT_CACHE_PORT="$value"
+                else
+                    warn "Ignoring config line $lineno: invalid apt_cache_port '$value'."
+                fi
+                ;;
+            *)
+                warn "Ignoring config line $lineno: unknown config key '$key'."
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+}
+
+load_config
+
+# ------------------------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------------------------
 
-DEFAULT_UBUNTU_SERIES="${DEFAULT_UBUNTU_SERIES:-resolute}"
+DEFAULT_UBUNTU_SERIES="${DEFAULT_UBUNTU_SERIES:-${CONFIG_SERIES:-resolute}}"
 
-APT_CACHE_ENABLED="${APT_CACHE_ENABLED:-true}"
-APT_CACHE_HTTPS="${APT_CACHE_HTTPS:-false}"
-APT_CACHE_PORT="${APT_CACHE_PORT:-3142}"
-LXD_BRIDGE="${LXD_BRIDGE:-lxdbr0}"
+APT_CACHE_ENABLED="${APT_CACHE_ENABLED:-${CONFIG_APT_CACHE_ENABLED:-true}}"
+APT_CACHE_HTTPS="${APT_CACHE_HTTPS:-${CONFIG_APT_CACHE_HTTPS:-false}}"
+APT_CACHE_PORT="${APT_CACHE_PORT:-${CONFIG_APT_CACHE_PORT:-3142}}"
+LXD_BRIDGE="${LXD_BRIDGE:-${CONFIG_BRIDGE:-lxdbr0}}"
 
-GPG_FORWARD_ENABLED="${GPG_FORWARD_ENABLED:-true}"
-GPG_KEY_ID="${GPG_KEY_ID:-${DEBSIGN_KEYID:-}}"
+GPG_FORWARD_ENABLED="${GPG_FORWARD_ENABLED:-${CONFIG_GPG_FORWARD_ENABLED:-true}}"
+GPG_KEY_ID="${GPG_KEY_ID:-${DEBSIGN_KEYID:-${CONFIG_GPG_KEY_ID:-}}}"
+
+PPA="${PPA:-${CONFIG_PPA:-}}"
+CPUS="${CPUS:-${CONFIG_CPUS:-}}"
+MEMORY="${MEMORY:-${CONFIG_MEMORY:-}}"
 
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
@@ -32,6 +220,7 @@ HOST_USERNAME="$(id -un)"
 LP_USERNAME="${GITUBUNTU_LPUSER:-$(
     git config --global --get gitubuntu.lpuser 2>/dev/null || true
 )}"
+LP_USERNAME="${LP_USERNAME:-${CONFIG_LP_USER:-}}"
 
 HOST_FULLNAME="${DEBFULLNAME:-$(
     git config --global --get user.name 2>/dev/null || true
@@ -45,8 +234,10 @@ DEV_USER="$HOST_USERNAME"
 DEV_HOME=""
 WORKSPACE=""
 ARTIFACT_CHANGES=""
+SOURCE_PACKAGE=""
+SOURCE_VERSION=""
 
-TOOLCHAIN_VERSION="4"
+TOOLCHAIN_VERSION="5"
 TOOLCHAIN_MARKER="/var/lib/dev-container/toolchain-v${TOOLCHAIN_VERSION}"
 
 # ------------------------------------------------------------------------------
@@ -110,7 +301,12 @@ SAFE_PROJECT_NAME="$(
 }
 
 SERIES="$DEFAULT_UBUNTU_SERIES"
-MODE="shell"
+MODE=""
+MODE_SET=false
+ASSUME_YES=false
+ALL_SERIES=false
+CONFIG_ACTION="show"
+PASS_THROUGH=()
 
 DO_EXPORT_ORIG=false
 DO_BUILD_DEP=false
@@ -123,17 +319,28 @@ SERIES_SET=false
 
 while (($#)); do
     case "$1" in
-        shell)
-            MODE="shell"
+        shell|build|source|destroy|clean|list|status|exec)
+            if [[ "$MODE_SET" == true ]]; then
+                error "Multiple commands given ('$MODE' and '$1')."
+            fi
+
+            MODE="$1"
+            MODE_SET=true
             ;;
-        build)
-            MODE="build"
-            ;;
-        source)
-            MODE="source"
+        config)
+            if [[ "$MODE_SET" == true ]]; then
+                error "Multiple commands given ('$MODE' and '$1')."
+            fi
+
+            MODE="config"
+            MODE_SET=true
+
+            if [[ "${2:-}" == "edit" ]]; then
+                CONFIG_ACTION="edit"
+                shift
+            fi
             ;;
         prepare|--prepare)
-            MODE="shell"
             DO_EXPORT_ORIG=true
             DO_BUILD_DEP=true
             ;;
@@ -143,74 +350,93 @@ while (($#)); do
         build-dep|--build-dep)
             DO_BUILD_DEP=true
             ;;
+        --series)
+            if [[ -z "${2:-}" ]]; then
+                error "Option --series requires a value."
+            fi
+
+            SERIES="$2"
+            SERIES_SET=true
+            shift
+            ;;
+        --series=*)
+            SERIES="${1#--series=}"
+
+            if [[ -z "$SERIES" ]]; then
+                error "Option --series requires a value."
+            fi
+
+            SERIES_SET=true
+            ;;
+        -y|--yes)
+            ASSUME_YES=true
+            ;;
+        --all)
+            ALL_SERIES=true
+            ;;
+        --)
+            shift
+            PASS_THROUGH=("$@")
+            break
+            ;;
         --help|-h)
-            cat <<EOF
-Usage: dev-container [COMMAND] [UBUNTU_SERIES] [OPTIONS]
-
-Commands:
-  shell           Open development shell (default)
-  build           Build binary packages
-  source          Build signed source packages
-  prepare         Export upstream tarball and install Build-Depends
-  export-orig     Export upstream tarball
-  build-dep       Install project Build-Depends
-
-Options:
-  --help          Display this help
-
-Examples:
-  dev-container
-  dev-container shell
-  dev-container tenacious
-  dev-container build
-  dev-container source
-  dev-container source tenacious
-  dev-container tenacious source
-  dev-container --prepare
-  dev-container tenacious --prepare
-EOF
+            usage
             exit 0
             ;;
         -*)
-            echo "[ERROR] Unknown option: $1" >&2
-            exit 1
+            error "Unknown option: $1"
             ;;
         *)
             if [[ "$SERIES_SET" == false ]]; then
                 SERIES="$1"
                 SERIES_SET=true
             else
-                echo "[ERROR] Unexpected argument: $1" >&2
-                exit 1
+                error "Unexpected argument: $1"
             fi
             ;;
     esac
     shift
 done
 
+MODE="${MODE:-shell}"
+
 [[ "$SERIES" =~ ^[a-z][a-z0-9-]*$ ]] ||
-    { echo "[ERROR] Invalid Ubuntu series: '$SERIES'" >&2; exit 1; }
+    error "Invalid Ubuntu series: '$SERIES'"
+
+if [[ "$MODE" == "exec" ]]; then
+    (( ${#PASS_THROUGH[@]} > 0 )) ||
+        error "exec requires a command after '--': exec [SERIES] -- CMD [ARGS...]"
+else
+    (( ${#PASS_THROUGH[@]} == 0 )) ||
+        error "Arguments after '--' are only supported by 'exec' in this version."
+fi
+
+if [[ "$ALL_SERIES" == true ]]; then
+    case "$MODE" in
+        destroy|clean) ;;
+        *)
+            error "--all is only valid with the destroy or clean commands."
+            ;;
+    esac
+fi
+
+if [[ "$DO_EXPORT_ORIG" == true || "$DO_BUILD_DEP" == true ]]; then
+    case "$MODE" in
+        shell|build|source|exec) ;;
+        *)
+            error "prepare/export-orig/build-dep cannot be combined with the '$MODE' command."
+            ;;
+    esac
+fi
 
 CONTAINER="dev-${SAFE_PROJECT_NAME}-${SERIES}"
 
-ARTIFACT_DIR="${PROJECT_DIR}/../${PROJECT_NAME}-artifacts/${SERIES}"
+ARTIFACT_ROOT="${PROJECT_DIR}/../${PROJECT_NAME}-artifacts"
+ARTIFACT_DIR="${ARTIFACT_ROOT}/${SERIES}"
 
 # ------------------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------------------
-
-log() {
-    echo "[INFO] $*"
-}
-
-warn() {
-    echo "[WARN] $*" >&2
-}
-
-error() {
-    echo "[ERROR] $*" >&2
-    exit 1
-}
 
 wait_for_container() {
     local retries=30
@@ -266,6 +492,18 @@ configure_apt_cache() {
 
     if [[ -z "$gateway" ]]; then
         warn "Unable to determine LXD bridge address. Skipping APT cache."
+        return 0
+    fi
+
+    # Probe the cache from the host; nothing to probe from inside the
+    # container before APT is usable there.
+    if ! timeout 2 bash -c 'exec 3<>/dev/tcp/$1/$2' \
+        probe "$gateway" "$APT_CACHE_PORT" 2>/dev/null; then
+        warn "APT cache ${gateway}:${APT_CACHE_PORT} unreachable; skipping proxy configuration."
+
+        lxc exec "$CONTAINER" -- rm -f /etc/apt/apt.conf.d/01proxy ||
+            warn "Failed to remove stale APT proxy configuration."
+
         return 0
     fi
 
@@ -351,6 +589,7 @@ ensure_dev_toolchain() {
 
     lxc exec "$CONTAINER" -- sh -c \
         'mkdir -p /var/lib/dev-container &&
+         rm -f /var/lib/dev-container/toolchain-v* &&
          touch "$1"' \
         sh "$TOOLCHAIN_MARKER"
 
@@ -360,6 +599,29 @@ ensure_dev_toolchain() {
 # ------------------------------------------------------------------------------
 # Development User
 # ------------------------------------------------------------------------------
+
+ensure_nopasswd_sudo() {
+    # Root does not need a sudoers drop-in.
+    if [[ "$HOST_UID" -eq 0 ]]; then
+        return 0
+    fi
+
+    local line="#${HOST_UID} ALL=(ALL:ALL) NOPASSWD:ALL"
+
+    lxc exec "$CONTAINER" -- sh -c \
+        'printf "%s\n" "$2" > "$1" && chmod 0440 "$1"' \
+        sh /etc/sudoers.d/90-dev-container "$line" ||
+        error "Failed to write sudoers drop-in for $DEV_USER."
+
+    if ! lxc exec "$CONTAINER" -- \
+        visudo -c -q -f /etc/sudoers.d/90-dev-container; then
+        lxc exec "$CONTAINER" -- \
+            rm -f /etc/sudoers.d/90-dev-container || true
+        error "sudoers drop-in failed validation; it has been removed."
+    fi
+
+    log "Passwordless sudo configured for $DEV_USER."
+}
 
 ensure_dev_user() {
     log "Configuring development user..."
@@ -404,6 +666,8 @@ ensure_dev_user() {
 
     lxc exec "$CONTAINER" -- usermod \
         --append --groups sudo "$DEV_USER"
+
+    ensure_nopasswd_sudo
 
     DEV_HOME=$(
         lxc exec "$CONTAINER" -- getent passwd "$DEV_USER" |
@@ -605,71 +869,197 @@ install_build_dependencies() {
 # Artifact Collection
 # ------------------------------------------------------------------------------
 
-collect_artifacts() {
-    local source_package
-    local source_version
-    local artifacts
-    local file
-    local target
-
-    source_package=$(
+read_source_metadata() {
+    SOURCE_PACKAGE=$(
         lxc exec "$CONTAINER" -- \
             dpkg-parsechangelog \
             --file "$WORKSPACE/debian/changelog" \
             -S Source
     )
 
-    source_version=$(
+    SOURCE_VERSION=$(
         lxc exec "$CONTAINER" -- \
             dpkg-parsechangelog \
             --file "$WORKSPACE/debian/changelog" \
             -S Version
     )
+}
+
+# Print the newest .changes file name for the current source version.
+find_latest_changes() {
+    lxc exec "$CONTAINER" -- find "$DEV_HOME" \
+        -maxdepth 1 \
+        \( -type f -o -type l \) \
+        -name "${SOURCE_PACKAGE}_${SOURCE_VERSION}_*.changes" \
+        -printf '%T@ %f\n' |
+        sort -n |
+        tail -n 1 |
+        cut -d' ' -f2-
+}
+
+# Print the file names listed in the Files: section of a .changes file.
+changes_manifest_files() {
+    local changes_path="$1"
+
+    lxc exec "$CONTAINER" -- awk '
+        /^-----BEGIN PGP SIGNED MESSAGE-----/ { next }
+        /^-----BEGIN PGP SIGNATURE-----/ { exit }
+        /^Files:/ { infiles = 1; next }
+        infiles && /^[[:space:]]/ {
+            if (NF >= 5) {
+                print $5
+            }
+            next
+        }
+        infiles { infiles = 0 }
+    ' "$changes_path"
+}
+
+pull_artifact() {
+    local file="$1"
+    local target
+
+    log "Pulling $file"
+
+    if lxc exec "$CONTAINER" -- test -L "$DEV_HOME/$file"; then
+        target=$(lxc exec "$CONTAINER" -- readlink -f "$DEV_HOME/$file")
+
+        lxc file pull "$CONTAINER$target" "$ARTIFACT_DIR/$file" ||
+            error "Failed to retrieve artifact: $file"
+    else
+        lxc file pull \
+            "$CONTAINER/$DEV_HOME/$file" \
+            "$ARTIFACT_DIR/" ||
+            error "Failed to retrieve artifact: $file"
+    fi
+}
+
+# Remove <source>_* files in the artifact directory that are not part of
+# the given keep list.
+prune_host_artifacts() {
+    local -a kept=("$@")
+    local -A keep=()
+    local file
+    local base
+
+    for file in "${kept[@]}"; do
+        keep["$file"]=1
+    done
+
+    while IFS= read -r -d '' file; do
+        base="${file##*/}"
+
+        if [[ -z "${keep["$base"]+set}" ]]; then
+            log "Pruning stale artifact: $base"
+            rm -f -- "$file"
+        fi
+    done < <(
+        find "$ARTIFACT_DIR" \
+            -maxdepth 1 \
+            -type f \
+            -name "${SOURCE_PACKAGE}_*" \
+            -print0
+    )
+}
+
+# Fallback for builds that produced no .changes file: pull everything
+# matching <source>_* from the container home.
+collect_by_glob() {
+    local artifacts_text=""
+    local artifacts=()
+    local file
+
+    artifacts_text="$(
+        lxc exec "$CONTAINER" -- find "$DEV_HOME" \
+            -maxdepth 1 \
+            \( -type f -o -type l \) \
+            -name "${SOURCE_PACKAGE}_*" \
+            -printf '%f\n'
+    )"
+
+    if [[ -n "$artifacts_text" ]]; then
+        mapfile -t artifacts <<< "$artifacts_text"
+    fi
+
+    if (( ${#artifacts[@]} == 0 )); then
+        warn "No build artifacts found."
+        return 0
+    fi
+
+    for file in "${artifacts[@]}"; do
+        [[ -n "$file" ]] || continue
+
+        pull_artifact "$file"
+
+        case "$file" in
+            "${SOURCE_PACKAGE}_${SOURCE_VERSION}_"*.changes)
+                ARTIFACT_CHANGES="$ARTIFACT_DIR/$file"
+                ;;
+        esac
+    done
+
+    log "Artifacts available in: $ARTIFACT_DIR"
+}
+
+collect_artifacts() {
+    local changes
+    local manifest_text=""
+    local manifest=()
+    local file
+
+    read_source_metadata
 
     mkdir -p "$ARTIFACT_DIR"
 
     log "Collecting build artifacts..."
 
-    artifacts=$(
-        lxc exec "$CONTAINER" -- find "$DEV_HOME" \
-            -maxdepth 1 \
-            \( -type f -o -type l \) \
-            -name "${source_package}_*" \
-            -printf '%f\n'
-    )
+    ARTIFACT_CHANGES=""
 
-    if [[ -z "$artifacts" ]]; then
-        warn "No build artifacts found."
-        return 0
-    fi
+    changes="$(find_latest_changes)"
 
-    # Read from fd 3: lxc exec inside the loop would otherwise drain stdin.
-    while IFS= read -r file <&3; do
-        [[ -n "$file" ]] || continue
+    if [[ -n "$changes" ]]; then
+        manifest_text="$(changes_manifest_files "$DEV_HOME/$changes")"
 
-        log "Pulling $file"
-
-        if lxc exec "$CONTAINER" -- test -L "$DEV_HOME/$file"; then
-            target=$(lxc exec "$CONTAINER" -- readlink -f "$DEV_HOME/$file")
-
-            lxc file pull "$CONTAINER$target" "$ARTIFACT_DIR/$file" ||
-                error "Failed to retrieve artifact: $file"
-        else
-            lxc file pull \
-                "$CONTAINER/$DEV_HOME/$file" \
-                "$ARTIFACT_DIR/" ||
-                error "Failed to retrieve artifact: $file"
+        if [[ -n "$manifest_text" ]]; then
+            mapfile -t manifest <<< "$manifest_text"
         fi
 
-        case "$file" in
-            "${source_package}_${source_version}_"*.changes)
-                ARTIFACT_CHANGES="$ARTIFACT_DIR/$file"
-                ;;
-        esac
+        for file in "${manifest[@]}"; do
+            [[ -n "$file" ]] || continue
+            pull_artifact "$file"
+        done
 
-    done 3<<< "$artifacts"
+        # The .changes file does not list itself.
+        pull_artifact "$changes"
+        ARTIFACT_CHANGES="$ARTIFACT_DIR/$changes"
 
-    log "Artifacts available in: $ARTIFACT_DIR"
+        prune_host_artifacts "${manifest[@]}" "$changes"
+
+        log "Artifacts available in: $ARTIFACT_DIR"
+    else
+        warn "No .changes manifest found; falling back to glob-based collection."
+        collect_by_glob
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Stale Build Output Purge
+# ------------------------------------------------------------------------------
+
+purge_stale_build_outputs() {
+    read_source_metadata
+
+    local base="${SOURCE_VERSION#*:}"
+    local upstream="${base%-*}"
+
+    log "Purging stale build outputs of ${SOURCE_PACKAGE} (preserving current orig tarball)..."
+
+    lxc exec "$CONTAINER" -- find "$DEV_HOME" \
+        -maxdepth 1 \
+        \( -type f -o -type l \) \
+        -name "${SOURCE_PACKAGE}_*" \
+        ! -name "${SOURCE_PACKAGE}_${upstream}.orig.tar.*" \
+        -print -delete
 }
 
 # ------------------------------------------------------------------------------
@@ -703,6 +1093,8 @@ sign_artifacts() {
 # ------------------------------------------------------------------------------
 
 build_binary() {
+    purge_stale_build_outputs
+
     log "Building binary packages..."
 
     dev_exec '
@@ -722,6 +1114,8 @@ build_binary() {
 # ------------------------------------------------------------------------------
 
 build_source() {
+    purge_stale_build_outputs
+
     log "Building source package..."
 
     export_orig
@@ -742,66 +1136,420 @@ build_source() {
 # Container Provisioning
 # ------------------------------------------------------------------------------
 
-command -v lxc >/dev/null 2>&1 ||
-    error "LXC client not found."
+require_lxc() {
+    command -v lxc >/dev/null 2>&1 ||
+        error "LXC client not found."
+}
 
-if ! lxc info "$CONTAINER" >/dev/null 2>&1; then
-    log "Creating container '$CONTAINER' (Ubuntu $SERIES)..."
+ensure_container() {
+    if ! lxc info "$CONTAINER" >/dev/null 2>&1; then
+        log "Creating container '$CONTAINER' (Ubuntu $SERIES)..."
 
-    if ! lxc launch "ubuntu:${SERIES}" "$CONTAINER" 2>/dev/null; then
-        log "Trying ubuntu-daily remote..."
+        if ! lxc launch "ubuntu:${SERIES}" "$CONTAINER" 2>/dev/null; then
+            log "Trying ubuntu-daily remote..."
 
-        lxc launch "ubuntu-daily:${SERIES}" "$CONTAINER" ||
-            error "Unable to launch Ubuntu image '$SERIES'."
+            lxc launch "ubuntu-daily:${SERIES}" "$CONTAINER" ||
+                error "Unable to launch Ubuntu image '$SERIES'."
+        fi
+
+        wait_for_container
+    else
+        log "Reusing container '$CONTAINER'."
+    fi
+}
+
+ensure_container_running() {
+    local status
+
+    status=$(lxc info "$CONTAINER" | awk '/^Status:/ {print $2}')
+
+    if [[ "$status" != "RUNNING" ]]; then
+        log "Starting container '$CONTAINER'..."
+        lxc start "$CONTAINER"
+        wait_for_container
+    fi
+}
+
+provision_container() {
+    require_lxc
+    ensure_container
+    ensure_container_running
+
+    configure_apt_cache
+    ensure_dev_toolchain
+    ensure_dev_user
+    ensure_workspace_mount
+    configure_git_identity
+    configure_gpg_agent
+
+    log "Development environment ready."
+    log "Container:     $CONTAINER"
+    log "Ubuntu series: $SERIES"
+    log "Project:       $PROJECT_DIR"
+    log "Workspace:     $WORKSPACE"
+    log "User:          $DEV_USER"
+    log "Launchpad:     ${LP_USERNAME:-not configured}"
+}
+
+# ------------------------------------------------------------------------------
+# Confirmations
+# ------------------------------------------------------------------------------
+
+confirm() {
+    local prompt="$1"
+
+    if [[ "$ASSUME_YES" == true ]]; then
+        return 0
     fi
 
-    wait_for_container
-else
-    log "Reusing container '$CONTAINER'."
-fi
+    if [[ ! -t 0 ]]; then
+        warn "Refusing to confirm '$prompt' without a terminal; use --yes."
+        return 1
+    fi
 
-STATUS=$(lxc info "$CONTAINER" | awk '/^Status:/ {print $2}')
+    local reply
 
-if [[ "$STATUS" != "RUNNING" ]]; then
-    log "Starting container '$CONTAINER'..."
-    lxc start "$CONTAINER"
-    wait_for_container
-fi
+    read -r -p "$prompt [y/N] " reply || return 1
 
-# ------------------------------------------------------------------------------
-# Environment Provisioning
-# ------------------------------------------------------------------------------
-
-configure_apt_cache
-ensure_dev_toolchain
-ensure_dev_user
-ensure_workspace_mount
-configure_git_identity
-configure_gpg_agent
+    [[ "$reply" =~ ^[Yy]$ ]]
+}
 
 # ------------------------------------------------------------------------------
-# Optional Preparation
+# Lifecycle Commands
 # ------------------------------------------------------------------------------
 
-if [[ "$DO_EXPORT_ORIG" == true ]]; then
-    export_orig
-fi
+container_state() {
+    local series="$1"
+    local name="dev-${SAFE_PROJECT_NAME}-${series}"
+    local status
 
-if [[ "$DO_BUILD_DEP" == true ]]; then
-    install_build_dependencies
-fi
+    if ! lxc info "$name" >/dev/null 2>&1; then
+        echo "absent"
+        return 0
+    fi
+
+    status=$(lxc info "$name" | awk '/^Status:/ {print $2}')
+
+    if [[ "$status" == "RUNNING" ]]; then
+        echo "running"
+    else
+        echo "stopped"
+    fi
+}
+
+# Print the series names of the project's existing containers.
+list_project_containers() {
+    local listing
+    local name
+
+    listing="$(lxc list "dev-${SAFE_PROJECT_NAME}-" --format csv -c n)"
+
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        [[ "$name" == "dev-${SAFE_PROJECT_NAME}-"* ]] || continue
+        echo "${name#dev-"${SAFE_PROJECT_NAME}"-}"
+    done <<< "$listing"
+}
+
+cmd_list() {
+    local names_text=""
+    local dirs_text=""
+    local -a names=()
+    local -a dirs=()
+    local -a entries=()
+    local -A seen=()
+    local series
+    local state
+    local artifacts
+
+    names_text="$(list_project_containers)"
+
+    if [[ -n "$names_text" ]]; then
+        mapfile -t names <<< "$names_text"
+    fi
+
+    if [[ -d "$ARTIFACT_ROOT" ]]; then
+        dirs_text="$(
+            find "$ARTIFACT_ROOT" \
+                -mindepth 1 -maxdepth 1 -type d -printf '%f\n'
+        )"
+
+        if [[ -n "$dirs_text" ]]; then
+            mapfile -t dirs <<< "$dirs_text"
+        fi
+    fi
+
+    for series in "${names[@]}" "${dirs[@]}"; do
+        if [[ -z "${seen["$series"]+set}" ]]; then
+            seen["$series"]=1
+            entries+=("$series")
+        fi
+    done
+
+    if (( ${#entries[@]} == 0 )); then
+        log "No containers or artifact directories found for this project."
+        return 0
+    fi
+
+    printf '%-14s %-9s %-9s %s\n' "SERIES" "STATE" "ARTIFACTS" "CONTAINER"
+
+    for series in "${entries[@]}"; do
+        state="$(container_state "$series")"
+
+        if [[ -d "$ARTIFACT_ROOT/$series" ]]; then
+            artifacts="yes"
+        else
+            artifacts="no"
+        fi
+
+        printf '%-14s %-9s %-9s %s\n' \
+            "$series" "$state" "$artifacts" \
+            "dev-${SAFE_PROJECT_NAME}-${series}"
+    done
+}
+
+cmd_status() {
+    local state
+    local gateway=""
+    local value
+    local toolchain="not marked"
+    local tmp
+
+    state="$(container_state "$SERIES")"
+
+    log "Container:      $CONTAINER"
+    log "State:          $state"
+    log "Ubuntu series:  $SERIES"
+    log "Bridge:         $LXD_BRIDGE"
+
+    gateway="$(lxc network get "$LXD_BRIDGE" ipv4.address 2>/dev/null |
+        cut -d/ -f1 || true)"
+
+    if [[ -n "$gateway" ]]; then
+        log "APT cache:      ${APT_CACHE_ENABLED} (${gateway}:${APT_CACHE_PORT})"
+    else
+        log "APT cache:      ${APT_CACHE_ENABLED} (port ${APT_CACHE_PORT})"
+    fi
+
+    log "GPG forwarding: $GPG_FORWARD_ENABLED"
+    log "Launchpad:      ${LP_USERNAME:-not configured}"
+    log "PPA:            ${PPA:-not configured}"
+    log "CPUs:           ${CPUS:-not set}"
+    log "Memory:         ${MEMORY:-not set}"
+
+    if [[ "$state" != "absent" ]]; then
+        value="$(lxc config device get "$CONTAINER" project-src source \
+            2>/dev/null || true)"
+        log "Mount source:   ${value:-not configured}"
+
+        value="$(lxc config device get "$CONTAINER" gpg-agent listen \
+            2>/dev/null || true)"
+        log "GPG agent:      ${value:-not forwarded}"
+
+        if [[ "$state" == "running" ]]; then
+            if lxc exec "$CONTAINER" -- \
+                test -f "$TOOLCHAIN_MARKER" >/dev/null 2>&1; then
+                toolchain="v${TOOLCHAIN_VERSION} installed"
+            fi
+        else
+            tmp="$(mktemp)"
+            if lxc file pull "$CONTAINER$TOOLCHAIN_MARKER" "$tmp" \
+                >/dev/null 2>&1; then
+                toolchain="v${TOOLCHAIN_VERSION} installed"
+            fi
+            rm -f "$tmp"
+        fi
+
+        log "Toolchain:      $toolchain"
+    fi
+
+    if [[ -d "$ARTIFACT_DIR" ]]; then
+        log "Artifacts:      $ARTIFACT_DIR (present)"
+    else
+        log "Artifacts:      $ARTIFACT_DIR (absent)"
+    fi
+}
+
+cmd_destroy() {
+    local -a requested=()
+    local -a targets=()
+    local names_text=""
+    local series
+    local name
+
+    if [[ "$ALL_SERIES" == true ]]; then
+        names_text="$(list_project_containers)"
+
+        if [[ -n "$names_text" ]]; then
+            mapfile -t requested <<< "$names_text"
+        fi
+    else
+        requested=("$SERIES")
+    fi
+
+    for series in "${requested[@]}"; do
+        if [[ "$(container_state "$series")" != "absent" ]]; then
+            targets+=("$series")
+        fi
+    done
+
+    if (( ${#targets[@]} == 0 )); then
+        log "No containers to destroy."
+        return 0
+    fi
+
+    confirm "Delete container(s): ${targets[*]}" ||
+        error "Aborted."
+
+    for series in "${targets[@]}"; do
+        name="dev-${SAFE_PROJECT_NAME}-${series}"
+        log "Deleting container '$name'..."
+        lxc delete -f "$name"
+    done
+
+    log "Container(s) deleted. Artifact directories are kept; use 'clean' to remove them."
+}
+
+cmd_clean() {
+    local -a requested=()
+    local -a targets=()
+    local dirs_text=""
+    local series
+    local dir
+
+    if [[ "$ALL_SERIES" == true ]]; then
+        if [[ -d "$ARTIFACT_ROOT" ]]; then
+            dirs_text="$(
+                find "$ARTIFACT_ROOT" \
+                    -mindepth 1 -maxdepth 1 -type d -printf '%f\n'
+            )"
+
+            if [[ -n "$dirs_text" ]]; then
+                mapfile -t requested <<< "$dirs_text"
+            fi
+        fi
+    else
+        requested=("$SERIES")
+    fi
+
+    for series in "${requested[@]}"; do
+        if [[ -d "$ARTIFACT_ROOT/$series" ]]; then
+            targets+=("$series")
+        fi
+    done
+
+    if (( ${#targets[@]} == 0 )); then
+        log "No artifact directories to clean."
+        return 0
+    fi
+
+    confirm "Remove artifact directory(ies): ${targets[*]}" ||
+        error "Aborted."
+
+    for series in "${targets[@]}"; do
+        dir="$ARTIFACT_ROOT/$series"
+        log "Removing '$dir'..."
+        rm -rf -- "$dir"
+    done
+
+    log "Artifact directory(ies) cleaned."
+}
+
+# ------------------------------------------------------------------------------
+# Configuration Command
+# ------------------------------------------------------------------------------
+
+cmd_config() {
+    if [[ "$CONFIG_ACTION" == "edit" ]]; then
+        if [[ ! -f "$CONFIG_FILE" ]]; then
+            mkdir -p "$(dirname "$CONFIG_FILE")"
+
+            cat > "$CONFIG_FILE" <<'EOF'
+# dev-container configuration file.
+# Format: key=value. Precedence: config file < environment < command line.
+#
+# series=resolute
+# bridge=lxdbr0
+# apt_cache_enabled=true
+# apt_cache_https=false
+# apt_cache_port=3142
+# gpg_forward_enabled=true
+# gpg_key_id=
+# lp_user=
+# ppa=
+# cpus=
+# memory=
+EOF
+        fi
+
+        exec "${EDITOR:-vi}" "$CONFIG_FILE"
+    fi
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        log "Config file: $CONFIG_FILE (present)"
+    else
+        log "Config file: $CONFIG_FILE (absent)"
+    fi
+
+    printf '%-20s %s\n' 'series' "$SERIES"
+    printf '%-20s %s\n' 'bridge' "$LXD_BRIDGE"
+    printf '%-20s %s\n' 'apt_cache_enabled' "$APT_CACHE_ENABLED"
+    printf '%-20s %s\n' 'apt_cache_https' "$APT_CACHE_HTTPS"
+    printf '%-20s %s\n' 'apt_cache_port' "$APT_CACHE_PORT"
+    printf '%-20s %s\n' 'gpg_forward_enabled' "$GPG_FORWARD_ENABLED"
+    printf '%-20s %s\n' 'gpg_key_id' "${GPG_KEY_ID:-not set}"
+    printf '%-20s %s\n' 'lp_user' "${LP_USERNAME:-not set}"
+    printf '%-20s %s\n' 'ppa' "${PPA:-not set}"
+    printf '%-20s %s\n' 'cpus' "${CPUS:-not set}"
+    printf '%-20s %s\n' 'memory' "${MEMORY:-not set}"
+}
+
+# ------------------------------------------------------------------------------
+# Exec Command
+# ------------------------------------------------------------------------------
+
+cmd_exec() {
+    if (( ${#PASS_THROUGH[@]} == 0 )); then
+        error "exec requires a command after '--': exec [SERIES] -- CMD [ARGS...]"
+    fi
+
+    dev_exec 'cd "$1" && shift && exec "$@"' \
+        "$WORKSPACE" "${PASS_THROUGH[@]}"
+}
+
+# ------------------------------------------------------------------------------
+# Provisioning Gate
+# ------------------------------------------------------------------------------
+
+case "$MODE" in
+    shell|build|source|exec)
+        require_lxc
+        provision_container
+
+        if [[ "$DO_EXPORT_ORIG" == true ]]; then
+            export_orig
+        fi
+
+        if [[ "$DO_BUILD_DEP" == true ]]; then
+            install_build_dependencies
+        fi
+        ;;
+
+    list|status|destroy)
+        require_lxc
+        ;;
+
+    config|clean)
+        ;;
+
+    *)
+        error "Unknown execution mode: $MODE"
+        ;;
+esac
 
 # ------------------------------------------------------------------------------
 # Command Dispatcher
 # ------------------------------------------------------------------------------
-
-log "Development environment ready."
-log "Container:     $CONTAINER"
-log "Ubuntu series: $SERIES"
-log "Project:       $PROJECT_DIR"
-log "Workspace:     $WORKSPACE"
-log "User:          $DEV_USER"
-log "Launchpad:     ${LP_USERNAME:-not configured}"
 
 case "$MODE" in
     shell)
@@ -821,8 +1569,28 @@ case "$MODE" in
         build_source
         ;;
 
-    *)
-        error "Unknown execution mode: $MODE"
+    exec)
+        cmd_exec
+        ;;
+
+    list)
+        cmd_list
+        ;;
+
+    status)
+        cmd_status
+        ;;
+
+    destroy)
+        cmd_destroy
+        ;;
+
+    clean)
+        cmd_clean
+        ;;
+
+    config)
+        cmd_config
         ;;
 esac
 
