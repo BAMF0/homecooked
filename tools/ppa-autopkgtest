@@ -1828,7 +1828,7 @@ _ppa_autopkgtest() {
         --watch|-w)
             COMPREPLY=( $(compgen -W "10 15 30 60" -- "$cur") ); return 0;;
         --format)
-            COMPREPLY=( $(compgen -W "markdown text json" -- "$cur") ); return 0;;
+            COMPREPLY=( $(compgen -W "launchpad markdown json" -- "$cur") ); return 0;;
     esac
 
     if [ -z "$sub" ] && [[ "$cur" != -* ]]; then
@@ -1847,7 +1847,7 @@ _ppa_autopkgtest() {
                 COMPREPLY=( $(compgen -W "--firefox --cookie --api-key --force -f -h --help" -- "$cur") )
             fi;;
         export)
-            COMPREPLY=( $(compgen -W "--release --ppa --arch --packages --pkg --format markdown text json -h --help" -- "$cur") );;
+            COMPREPLY=( $(compgen -W "--release --ppa --arch --packages --pkg --format launchpad markdown json -h --help" -- "$cur") );;
         logs)
             COMPREPLY=( $(compgen -W "--release --ppa --arch --run --summary --tail --grep --list --no-pager -h --help" -- "$cur") );;
         retry)
@@ -1903,7 +1903,7 @@ _ppa-autopkgtest() {
         --watch|-w)
             compadd 10 15 30 60; return;;
         --format)
-            compadd markdown text json; return;;
+            compadd launchpad markdown json; return;;
     esac
 
     if [[ -z $sub && $PREFIX != -* ]]; then
@@ -1921,7 +1921,7 @@ _ppa-autopkgtest() {
             compadd -- --firefox --cookie --api-key --force -f -h --help;;
         export)
             compadd -- --release --ppa --arch --packages --pkg --format \
-                markdown text json -h --help;;
+                launchpad markdown json -h --help;;
         logs)
             compadd -- --release --ppa --arch --run --summary --tail \
                 --grep --list --no-pager -h --help;;
@@ -1971,8 +1971,7 @@ def _cell_verdict(cell):
 def export_markdown(release, ppa, owner, ppa_name, packages, arches,
                     versions, cells):
     lines = []
-    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
-    results_url = "%s/results/%s/" % (BASE, container)
+    results_url = "%s/user/%s/ppa/%s" % (BASE, owner, ppa_name)
     links = []
 
     lines.append("## Autopkgtest results")
@@ -2028,41 +2027,31 @@ def export_markdown(release, ppa, owner, ppa_name, packages, arches,
     return "\n".join(lines)
 
 
-def export_text(release, ppa, owner, ppa_name, packages, arches,
-                versions, cells):
+def export_launchpad(release, ppa, owner, ppa_name, packages, arches,
+                     versions, cells):
+    """Plain text that renders correctly in Launchpad MP descriptions.
+
+    Launchpad does not render Markdown, so this avoids all Markdown syntax:
+    one blank-line-separated paragraph per (package, arch), bare URLs that
+    Launchpad auto-links, and no tables, emphasis or reference-style links.
+    """
     lines = []
-    container = "autopkgtest-%s-%s-%s" % (release, owner, ppa_name)
-    results_url = "%s/results/%s/" % (BASE, container)
-    links = []
+    results_url = "%s/user/%s/ppa/%s" % (BASE, owner, ppa_name)
 
-    lines.append("Autopkgtest results")
-    lines.append("PPA:      ppa:%s" % ppa)
-    lines.append("Release:  %s" % release)
+    lines.append("Autopkgtest results for ppa:%s, release %s" % (ppa, release))
     lines.append("")
-
-    pkg_w = max(len("PACKAGE"), max(len(p) for p in packages)) + 2
-    ver_w = max(len("VERSION"), max(len(versions.get(p, "")) for p in packages) if any(versions.get(p) for p in packages) else len("VERSION")) + 2
-    arch_cols = [max(len(a), 18) + 2 for a in arches]
-
-    header = "  %-*s%-*s" % (pkg_w, "PACKAGE", ver_w, "VERSION")
-    for arch, w in zip(arches, arch_cols):
-        header += "%-*s" % (w, arch.upper())
-    lines.append(header)
 
     for pkg in packages:
         ver = versions.get(pkg, "")
-        row = "  %-*s%-*s" % (pkg_w, pkg, ver_w, ver)
-        for arch, w in zip(arches, arch_cols):
+        for arch in arches:
             cell = cells.get((pkg, arch), Cell())
-            verdict = _cell_verdict(cell)
-            text = verdict
+            verdict = EXPORT_STATES.get(cell.state, cell.state.upper())
+            if cell.detail:
+                verdict = "%s (%s)" % (verdict, cell.detail)
             if cell.url and cell.state in LINKABLE:
-                links.append(cell.url)
-                ref = len(links)
-                text = "%s [%d]" % (verdict, ref)
-            row += "%-*s" % (w, text)
-        lines.append(row)
-    lines.append("")
+                verdict = "%s — %s" % (verdict, cell.url)
+            lines.append("%s %s %s: %s" % (pkg, ver, arch, verdict))
+            lines.append("")
 
     counts = {}
     for cell in cells.values():
@@ -2075,13 +2064,9 @@ def export_text(release, ppa, owner, ppa_name, packages, arches,
         if n:
             parts.append("%d %s" % (n, EXPORT_STATES[state].lower()))
     if parts:
-        lines.append("Summary: " + " · ".join(parts))
-    lines.append("Results: %s" % results_url)
-
-    if links:
+        lines.append("Summary: " + ", ".join(parts))
         lines.append("")
-        for i, url in enumerate(links, 1):
-            lines.append("[%d] %s" % (i, url))
+    lines.append("Full results: %s" % results_url)
 
     return "\n".join(lines)
 
@@ -2109,8 +2094,7 @@ def export_json(release, ppa, owner, ppa_name, packages, arches,
     for cell in cells.values():
         counts[cell.state] = counts.get(cell.state, 0) + 1
     data["summary"] = counts
-    data["results_url"] = "%s/results/autopkgtest-%s-%s-%s/" % (
-        BASE, release, owner, ppa_name)
+    data["results_url"] = "%s/user/%s/ppa/%s" % (BASE, owner, ppa_name)
 
     return json.dumps(data, indent=2, sort_keys=True)
 
@@ -2131,12 +2115,12 @@ def cmd_export(args):
     if args.format == "json":
         print(export_json(release, ppa, owner, ppa_name, packages, arches,
                           versions, cells))
-    elif args.format == "text":
-        print(export_text(release, ppa, owner, ppa_name, packages, arches,
-                          versions, cells))
-    else:
+    elif args.format == "markdown":
         print(export_markdown(release, ppa, owner, ppa_name, packages, arches,
                               versions, cells))
+    else:
+        print(export_launchpad(release, ppa, owner, ppa_name, packages,
+                              arches, versions, cells))
 
     return 1 if any(c.state in ("fail", "error") for c in cells.values()) else 0
 
@@ -2409,7 +2393,8 @@ examples:
   ppa-autopkgtest --dry-run                # print request URLs only
   ppa-autopkgtest status                   # status dashboard
   ppa-autopkgtest status --watch 20        # live dashboard, 20s refresh
-  ppa-autopkgtest export                   # Markdown table for LP merge comments
+  ppa-autopkgtest export                   # launchpad-ready plain text for MP comments
+  ppa-autopkgtest export --format markdown # Markdown table (GitHub / other forges)
   ppa-autopkgtest export --format json     # machine-readable JSON
   ppa-autopkgtest logs casper              # full log in pager
   ppa-autopkgtest logs casper --summary    # verdicts + timeline only
@@ -2482,13 +2467,13 @@ def main(argv=None):
     c.add_argument("--refresh", action="store_true",
                    help="refresh completion caches (releases, PPAs, packages)")
 
-    e = sub.add_parser("export", help="export results for Launchpad MP comments",
+    e = sub.add_parser("export", help="export results for Launchpad merge proposals",
                        epilog=EPILOG,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     common(e)
-    e.add_argument("--format", choices=["markdown", "text", "json"],
-                   default="markdown",
-                   help="output format (default: markdown)")
+    e.add_argument("--format", choices=["launchpad", "markdown", "json"],
+                   default="launchpad",
+                   help="output format (default: launchpad)")
 
     l = sub.add_parser("logs", help="inspect autopkgtest result logs",
                        epilog=EPILOG,

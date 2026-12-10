@@ -44,6 +44,8 @@ Commands:
   export-orig     Export upstream tarball
   build-dep       Install project Build-Depends
   exec            Run a command in the workspace (exec [SERIES] -- CMD [ARGS...])
+  lintian         Run lintian on the latest .changes file (lintian [SERIES])
+  upload          Upload the signed .changes file to a PPA (upload [SERIES])
   list            List project containers and artifact directories
   status          Show resolved configuration and container status
   destroy         Delete a container (destroy [SERIES] or destroy --all)
@@ -52,9 +54,18 @@ Commands:
 
 Options:
   --series NAME   Set Ubuntu series (alternative to positional series)
+  --lintian       Run lintian after a successful build (build only)
+  --ppa OWNER/NAME
+                  PPA to upload to (upload only; alternative to config
+                  key 'ppa' or environment PPA)
+  --dry-run       Show the upload target without uploading (upload only)
+  --cpus N        CPU count for a newly created container (limits.cpu)
+  --memory SIZE   Memory limit for a newly created container, e.g. 2GiB
+                  (limits.memory)
   --all           Act on all series (destroy and clean only)
-  -y, --yes       Assume yes for confirmations
-  --              Separate the exec command from its arguments
+  -y, --yes       Assume yes for confirmations (destroy, clean, upload)
+  --              Separate the command (exec) or the dpkg-buildpackage
+                  flags (build, source) from the preceding arguments
   --help          Display this help
 
 Configuration:
@@ -77,6 +88,12 @@ Examples:
   dev-container --prepare
   dev-container tenacious --prepare
   dev-container exec tenacious -- uname -a
+  dev-container build -- -j4 -nc
+  dev-container build --lintian
+  dev-container lintian
+  dev-container upload --ppa owner/name --dry-run
+  dev-container upload --ppa owner/name -y
+  dev-container --cpus 4 --memory 2GiB build
   dev-container list
   dev-container status tenacious
   dev-container destroy tenacious
@@ -310,6 +327,8 @@ PASS_THROUGH=()
 
 DO_EXPORT_ORIG=false
 DO_BUILD_DEP=false
+DO_LINTIAN=false
+DRY_RUN=false
 
 # ------------------------------------------------------------------------------
 # Argument Parsing
@@ -319,7 +338,7 @@ SERIES_SET=false
 
 while (($#)); do
     case "$1" in
-        shell|build|source|destroy|clean|list|status|exec)
+        shell|build|source|destroy|clean|list|status|exec|lintian|upload)
             if [[ "$MODE_SET" == true ]]; then
                 error "Multiple commands given ('$MODE' and '$1')."
             fi
@@ -374,6 +393,57 @@ while (($#)); do
         --all)
             ALL_SERIES=true
             ;;
+        --lintian)
+            DO_LINTIAN=true
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            ;;
+        --ppa)
+            if [[ -z "${2:-}" ]]; then
+                error "Option --ppa requires a value."
+            fi
+
+            PPA="$2"
+            shift
+            ;;
+        --ppa=*)
+            PPA="${1#--ppa=}"
+
+            if [[ -z "$PPA" ]]; then
+                error "Option --ppa requires a value."
+            fi
+            ;;
+        --cpus)
+            if [[ -z "${2:-}" ]]; then
+                error "Option --cpus requires a value."
+            fi
+
+            CPUS="$2"
+            shift
+            ;;
+        --cpus=*)
+            CPUS="${1#--cpus=}"
+
+            if [[ -z "$CPUS" ]]; then
+                error "Option --cpus requires a value."
+            fi
+            ;;
+        --memory)
+            if [[ -z "${2:-}" ]]; then
+                error "Option --memory requires a value."
+            fi
+
+            MEMORY="$2"
+            shift
+            ;;
+        --memory=*)
+            MEMORY="${1#--memory=}"
+
+            if [[ -z "$MEMORY" ]]; then
+                error "Option --memory requires a value."
+            fi
+            ;;
         --)
             shift
             PASS_THROUGH=("$@")
@@ -406,9 +476,12 @@ MODE="${MODE:-shell}"
 if [[ "$MODE" == "exec" ]]; then
     (( ${#PASS_THROUGH[@]} > 0 )) ||
         error "exec requires a command after '--': exec [SERIES] -- CMD [ARGS...]"
+elif [[ "$MODE" == "build" || "$MODE" == "source" ]]; then
+    # Trailing arguments after '--' are forwarded to dpkg-buildpackage.
+    :
 else
     (( ${#PASS_THROUGH[@]} == 0 )) ||
-        error "Arguments after '--' are only supported by 'exec' in this version."
+        error "Arguments after '--' are only supported by 'exec', 'build' and 'source'."
 fi
 
 if [[ "$ALL_SERIES" == true ]]; then
@@ -427,6 +500,32 @@ if [[ "$DO_EXPORT_ORIG" == true || "$DO_BUILD_DEP" == true ]]; then
             error "prepare/export-orig/build-dep cannot be combined with the '$MODE' command."
             ;;
     esac
+fi
+
+if [[ "$DO_LINTIAN" == true && "$MODE" != "build" ]]; then
+    error "--lintian is only valid with the 'build' command."
+fi
+
+if [[ "$DRY_RUN" == true && "$MODE" != "upload" ]]; then
+    error "--dry-run is only valid with the 'upload' command."
+fi
+
+if [[ -n "$PPA" ]]; then
+    [[ "$PPA" =~ ^[a-z0-9][a-z0-9+._-]*/[a-z0-9][a-z0-9+._-]*$ ]] ||
+        error "Invalid PPA: '$PPA' (expected 'owner/name')."
+fi
+
+if [[ -n "$CPUS" ]]; then
+    [[ "$CPUS" =~ ^[1-9][0-9]*$ ]] ||
+        error "Invalid CPU count: '$CPUS' (expected a positive integer)."
+fi
+
+if [[ -n "$MEMORY" ]]; then
+    [[ "$MEMORY" =~ ^[0-9]+([kKMGTPE][iI]?B?|%)?$ ]] ||
+        error "Invalid memory limit: '$MEMORY' (e.g. 2GiB, 512kB, 1EB, 50%)."
+
+    [[ "$MEMORY" != "0" && "$MEMORY" != "0%" ]] ||
+        error "Invalid memory limit: '$MEMORY' (must be greater than zero)."
 fi
 
 CONTAINER="dev-${SAFE_PROJECT_NAME}-${SERIES}"
@@ -487,7 +586,7 @@ configure_apt_cache() {
 
     gateway=$(
         lxc network get "$LXD_BRIDGE" ipv4.address 2>/dev/null |
-            cut -d/ -f1
+            cut -d/ -f1 || true
     )
 
     if [[ -z "$gateway" ]]; then
@@ -866,6 +965,77 @@ install_build_dependencies() {
 }
 
 # ------------------------------------------------------------------------------
+# Build Auto-Preparation
+# ------------------------------------------------------------------------------
+
+# Return 0 when dpkg-checkbuilddeps reports unmet build requirements.
+needs_build_dependencies() {
+    local missing
+
+    # The assignment runs in a condition context, so a failing check does
+    # not trip errexit. dpkg-checkbuilddeps reports unmet requirements on
+    # stderr only; the redirect pair captures stderr and discards stdout.
+    if missing="$(
+        dev_exec 'cd "$1" && dpkg-checkbuilddeps' "$WORKSPACE" 2>&1 >/dev/null
+    )"; then
+        return 1
+    fi
+
+    log "Unmet build requirements: ${missing}"
+
+    return 0
+}
+
+# Return 0 when the current version's orig tarball exists in the container.
+orig_tarball_present() {
+    read_source_metadata
+
+    local base="${SOURCE_VERSION#*:}"
+    local upstream="${base%-*}"
+    local found
+
+    found="$(
+        lxc exec "$CONTAINER" -- find "$DEV_HOME" \
+            -maxdepth 1 \
+            \( -type f -o -type l \) \
+            -name "${SOURCE_PACKAGE}_${upstream}.orig.tar.*" \
+            -printf '%f\n' -quit
+    )"
+
+    [[ -n "$found" ]]
+}
+
+# Return 0 when an orig tarball must be exported before building: the
+# package is not native and the current version's tarball is absent.
+orig_tarball_needed() {
+    read_source_metadata
+
+    local base="${SOURCE_VERSION#*:}"
+
+    # Native packages (no Debian revision) carry no separate orig tarball.
+    [[ "$base" == *-* ]] || return 1
+
+    ! orig_tarball_present
+}
+
+# Make the workspace buildable: export the orig tarball when it is
+# missing and install build dependencies when they are unmet.
+auto_prepare() {
+    if orig_tarball_needed; then
+        log "Orig tarball for ${SOURCE_PACKAGE} ${SOURCE_VERSION#*:} is missing; exporting."
+        export_orig
+    else
+        log "Orig tarball present or not required; skipping export."
+    fi
+
+    if needs_build_dependencies; then
+        install_build_dependencies
+    else
+        log "Build dependencies satisfied."
+    fi
+}
+
+# ------------------------------------------------------------------------------
 # Artifact Collection
 # ------------------------------------------------------------------------------
 
@@ -934,30 +1104,49 @@ pull_artifact() {
     fi
 }
 
-# Remove <source>_* files in the artifact directory that are not part of
-# the given keep list.
+# Remove stale package files in the artifact directory that are not part
+# of the given keep list. Binary packages may carry names that differ
+# from the source package, so besides ${SOURCE_PACKAGE}_* the files of
+# every binary package named in the keep list are considered as well.
 prune_host_artifacts() {
     local -a kept=("$@")
     local -A keep=()
+    local -A prefixes=()
     local file
     local base
+    local prefix
 
     for file in "${kept[@]}"; do
         keep["$file"]=1
+
+        case "$file" in
+            *.deb|*.ddeb)
+                # Debian package names, versions and architectures
+                # contain no underscore, so the text before the first
+                # '_' is the binary package name.
+                prefixes["${file%%_*}"]=1
+                ;;
+        esac
     done
+
+    prefixes["$SOURCE_PACKAGE"]=1
 
     while IFS= read -r -d '' file; do
         base="${file##*/}"
 
-        if [[ -z "${keep["$base"]+set}" ]]; then
-            log "Pruning stale artifact: $base"
-            rm -f -- "$file"
-        fi
+        [[ -z "${keep["$base"]+set}" ]] || continue
+
+        for prefix in "${!prefixes[@]}"; do
+            if [[ "$base" == "${prefix}_"* ]]; then
+                log "Pruning stale artifact: $base"
+                rm -f -- "$file"
+                break
+            fi
+        done
     done < <(
         find "$ARTIFACT_DIR" \
             -maxdepth 1 \
             -type f \
-            -name "${SOURCE_PACKAGE}_*" \
             -print0
     )
 }
@@ -1089,22 +1278,144 @@ sign_artifacts() {
 }
 
 # ------------------------------------------------------------------------------
+# Lintian
+# ------------------------------------------------------------------------------
+
+# Run lintian inside the container against a .changes file (relative to
+# the development home) and store the report in the artifact directory.
+# Exits non-zero if and only if the report contains error tags; a lintian
+# run-time failure (exit 1) is always fatal.
+run_lintian() {
+    local changes_rel="$1"
+    local report="${ARTIFACT_DIR}/${changes_rel}.lintian.txt"
+    local rc=0
+    local errors
+    local warnings
+
+    mkdir -p "$ARTIFACT_DIR"
+
+    log "Running lintian on ${changes_rel}..."
+
+    dev_exec 'cd "$1" && lintian --info "$2"' \
+        "$DEV_HOME" "$changes_rel" > "$report" || rc=$?
+
+    if [[ "$rc" -eq 1 ]]; then
+        error "lintian failed to run on ${changes_rel}; see $report"
+    fi
+
+    errors=$(grep -c '^E:' "$report" || true)
+    warnings=$(grep -c '^W:' "$report" || true)
+
+    log "Lintian found ${errors} error(s) and ${warnings} warning(s)."
+    log "Lintian report: $report"
+
+    if (( errors > 0 )); then
+        error "lintian reported errors in ${changes_rel}; see $report"
+    fi
+}
+
+# Print the newest current-version .changes file name in the artifact
+# directory, if any.
+host_latest_changes() {
+    [[ -d "$ARTIFACT_DIR" ]] || return 0
+
+    find "$ARTIFACT_DIR" \
+        -maxdepth 1 \
+        -type f \
+        -name "${SOURCE_PACKAGE}_${SOURCE_VERSION}_*.changes" \
+        -printf '%T@ %f\n' |
+        sort -n |
+        tail -n 1 |
+        cut -d' ' -f2-
+}
+
+# Push the collected artifacts from the artifact directory into the
+# container home so lintian can examine them. Binary packages may carry
+# names that differ from the source package, so every regular file is
+# restored except lintian reports.
+push_artifacts_to_container() {
+    local -a files=()
+    local file
+
+    while IFS= read -r -d '' file; do
+        case "${file##*/}" in
+            *.lintian.txt) continue ;;
+        esac
+        files+=("$file")
+    done < <(
+        find "$ARTIFACT_DIR" \
+            -maxdepth 1 \
+            -type f \
+            -print0
+    )
+
+    if (( ${#files[@]} == 0 )); then
+        error "No artifacts found in $ARTIFACT_DIR."
+    fi
+
+    for file in "${files[@]}"; do
+        log "Pushing ${file##*/} into the container..."
+
+        lxc file push "$file" \
+            "$CONTAINER/$DEV_HOME/${file##*/}" \
+            --uid "$HOST_UID" --gid "$HOST_GID" ||
+            error "Failed to push artifact: ${file##*/}"
+    done
+}
+
+# lintian command: lint the current .changes file inside the container.
+# When the container no longer holds the artifacts, they are restored
+# from the artifact directory first.
+cmd_lintian() {
+    local changes
+
+    read_source_metadata
+
+    changes="$(find_latest_changes)"
+
+    if [[ -z "$changes" ]]; then
+        changes="$(host_latest_changes)"
+
+        if [[ -n "$changes" ]]; then
+            log "No .changes file in the container; restoring artifacts from ${ARTIFACT_DIR}."
+            push_artifacts_to_container
+        fi
+    fi
+
+    if [[ -z "$changes" ]]; then
+        error "No .changes file for ${SOURCE_PACKAGE} ${SOURCE_VERSION}. Run 'build' or 'source' first."
+    fi
+
+    run_lintian "$changes"
+}
+
+# ------------------------------------------------------------------------------
 # Binary Package Build
 # ------------------------------------------------------------------------------
 
 build_binary() {
     purge_stale_build_outputs
+    auto_prepare
 
     log "Building binary packages..."
 
     dev_exec '
         cd "$1"
-        dpkg-buildpackage -b -us -uc
-    ' "$WORKSPACE" ||
+        shift
+        dpkg-buildpackage -b -us -uc "$@"
+    ' "$WORKSPACE" "${PASS_THROUGH[@]}" ||
         error "Binary package build failed."
 
     collect_artifacts
     sign_artifacts
+
+    if [[ "$DO_LINTIAN" == true ]]; then
+        if [[ -n "$ARTIFACT_CHANGES" ]]; then
+            run_lintian "$(basename "$ARTIFACT_CHANGES")"
+        else
+            warn "No .changes file collected; skipping lintian."
+        fi
+    fi
 
     log "Binary package build completed."
 }
@@ -1115,15 +1426,15 @@ build_binary() {
 
 build_source() {
     purge_stale_build_outputs
+    auto_prepare
 
     log "Building source package..."
 
-    export_orig
-
     dev_exec '
         cd "$1"
-        dpkg-buildpackage -S -sa -us -uc
-    ' "$WORKSPACE" ||
+        shift
+        dpkg-buildpackage -S -sa -us -uc "$@"
+    ' "$WORKSPACE" "${PASS_THROUGH[@]}" ||
         error "Source package build failed."
 
     collect_artifacts
@@ -1142,18 +1453,32 @@ require_lxc() {
 }
 
 ensure_container() {
+    local -a limits=()
+
+    if [[ -n "$CPUS" ]]; then
+        limits+=(-c "limits.cpu=${CPUS}")
+    fi
+
+    if [[ -n "$MEMORY" ]]; then
+        limits+=(-c "limits.memory=${MEMORY}")
+    fi
+
     if ! lxc info "$CONTAINER" >/dev/null 2>&1; then
         log "Creating container '$CONTAINER' (Ubuntu $SERIES)..."
 
-        if ! lxc launch "ubuntu:${SERIES}" "$CONTAINER" 2>/dev/null; then
+        if ! lxc launch "${limits[@]}" "ubuntu:${SERIES}" "$CONTAINER" 2>/dev/null; then
             log "Trying ubuntu-daily remote..."
 
-            lxc launch "ubuntu-daily:${SERIES}" "$CONTAINER" ||
+            lxc launch "${limits[@]}" "ubuntu-daily:${SERIES}" "$CONTAINER" ||
                 error "Unable to launch Ubuntu image '$SERIES'."
         fi
 
         wait_for_container
     else
+        if (( ${#limits[@]} > 0 )); then
+            warn "Container '$CONTAINER' already exists; ignoring --cpus/--memory (limits apply at creation only)."
+        fi
+
         log "Reusing container '$CONTAINER'."
     fi
 }
@@ -1518,11 +1843,118 @@ cmd_exec() {
 }
 
 # ------------------------------------------------------------------------------
+# Upload Command (host side)
+# ------------------------------------------------------------------------------
+
+DPUT_CF=""
+
+cleanup_dput_config() {
+    if [[ -n "$DPUT_CF" ]]; then
+        rm -f -- "$DPUT_CF"
+        DPUT_CF=""
+    fi
+}
+
+# Upload the newest signed .changes file from the artifact directory to
+# the configured PPA using dput on the host. Key material never leaves
+# the host, so this command never touches LXD.
+cmd_upload() {
+    local changes=""
+    local changes_path
+    local owner
+    local name
+    local rc=0
+
+    command -v dput >/dev/null 2>&1 ||
+        error "dput not found on the host; install it with: sudo apt install dput-ng"
+
+    [[ -n "$PPA" ]] ||
+        error "No PPA configured; pass '--ppa owner/name' or set 'ppa=' in $CONFIG_FILE."
+
+    [[ -d "$ARTIFACT_DIR" ]] ||
+        error "No artifact directory for series '$SERIES'; run 'source' first."
+
+    changes="$(
+        find "$ARTIFACT_DIR" \
+            -maxdepth 1 \
+            -type f \
+            -name '*.changes' \
+            -printf '%T@ %f\n' |
+            sort -n |
+            tail -n 1 |
+            cut -d' ' -f2-
+    )"
+
+    [[ -n "$changes" ]] ||
+        error "No .changes file in $ARTIFACT_DIR; run 'source' first."
+
+    changes_path="$ARTIFACT_DIR/$changes"
+
+    grep -q '^-----BEGIN PGP SIGNATURE-----' "$changes_path" ||
+        error "${changes} is not signed; sign it first, e.g.: debsign \"$changes_path\""
+
+    if [[ "$changes" != *_source.changes ]]; then
+        warn "${changes} is not a source upload; PPAs accept source-only .changes files."
+    fi
+
+    owner="${PPA%%/*}"
+    name="${PPA#*/}"
+
+    log "Upload target: ppa.launchpad.net/~${owner}/${name}/ (${PPA})"
+    log "Changes file: $changes_path"
+
+    DPUT_CF="$(mktemp)"
+    trap cleanup_dput_config EXIT
+
+    cat > "$DPUT_CF" <<EOF
+[DEFAULT]
+allow_unsigned_uploads = 0
+passive_ftp = 1
+
+[dev-container-ppa]
+fqdn = ppa.launchpad.net
+method = ftp
+incoming = ~${owner}/${name}/
+login = anonymous
+EOF
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log "Simulating upload; nothing will be uploaded..."
+
+        dput -c "$DPUT_CF" -s dev-container-ppa "$changes_path" || rc=$?
+
+        cleanup_dput_config
+        trap - EXIT
+
+        if [[ "$rc" -ne 0 ]]; then
+            error "dput simulation failed (exit $rc)."
+        fi
+
+        log "Dry run complete; no files were uploaded."
+        return 0
+    fi
+
+    confirm "Upload $changes to ~${owner}/${name}/ on ppa.launchpad.net" ||
+        error "Aborted."
+
+    dput -c "$DPUT_CF" dev-container-ppa "$changes_path" || rc=$?
+
+    cleanup_dput_config
+    trap - EXIT
+
+    if [[ "$rc" -ne 0 ]]; then
+        error "Upload failed (dput exit $rc)."
+    fi
+
+    log "Uploaded $changes to $PPA."
+}
+
+# ------------------------------------------------------------------------------
 # Provisioning Gate
 # ------------------------------------------------------------------------------
 
 case "$MODE" in
-    shell|build|source|exec)
+    shell|build|source|exec|lintian)
         require_lxc
         provision_container
 
@@ -1539,7 +1971,7 @@ case "$MODE" in
         require_lxc
         ;;
 
-    config|clean)
+    config|clean|upload)
         ;;
 
     *)
@@ -1571,6 +2003,14 @@ case "$MODE" in
 
     exec)
         cmd_exec
+        ;;
+
+    lintian)
+        cmd_lintian
+        ;;
+
+    upload)
+        cmd_upload
         ;;
 
     list)

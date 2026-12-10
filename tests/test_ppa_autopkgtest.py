@@ -172,14 +172,51 @@ check("md has link def [2]", "[2]: https://x/tomb/" in md)
 check("md has summary", "**Summary:**" in md)
 check("md has PPA", "ppa:bamf0/foo" in md)
 check("md has results link", "[Full results]" in md)
+check("md results link is ppa page",
+      "https://autopkgtest.ubuntu.com/user/bamf0/ppa/foo" in md)
 
-# --- export: text with numbered refs ----------------------------------------
-txt = m.export_text("stonking", "bamf0/foo", "bamf0", "foo",
-                    ["casper", "tomb"], ["amd64"], versions, cells)
-check("text has FAIL", "FAIL" in txt)
-check("text has [1]", "[1]" in txt)
-check("text has link", "https://x/casper/" in txt)
-check("text has Results:", "Results:" in txt)
+# --- export: Launchpad plain text (default format) --------------------------
+cells2 = {
+    ("casper", "amd64"): m.Cell(state="fail", detail="6m37s",
+                                url="https://x/casper-log.gz"),
+    ("casper", "arm64"): m.Cell(state="running", detail="4m12s"),
+    ("tomb", "amd64"): m.Cell(state="pass", detail="2m27s",
+                              url="https://x/tomb-log.gz"),
+    ("tomb", "arm64"): m.Cell(state="queued", detail="#3/41"),
+}
+lp = m.export_launchpad("stonking", "bamf0/foo", "bamf0", "foo",
+                        ["casper", "tomb"], ["amd64", "arm64"], versions,
+                        cells2)
+expected_lp = """\
+Autopkgtest results for ppa:bamf0/foo, release stonking
+
+casper 26.10.0 amd64: FAIL (6m37s) — https://x/casper-log.gz
+
+casper 26.10.0 arm64: RUNNING (4m12s)
+
+tomb 2.13+dfsg-1 amd64: PASS (2m27s) — https://x/tomb-log.gz
+
+tomb 2.13+dfsg-1 arm64: QUEUED (#3/41)
+
+Summary: 1 pass, 1 fail, 1 running, 1 queued
+
+Full results: https://autopkgtest.ubuntu.com/user/bamf0/ppa/foo"""
+check("lp exact output", lp == expected_lp, repr(lp))
+check("lp lacks raw results index URL", "/results/autopkgtest-" not in lp)
+for needle in ["ppa:bamf0/foo", "stonking", "casper 26.10.0",
+               "tomb 2.13+dfsg-1", "FAIL (6m37s)", "PASS (2m27s)",
+               "RUNNING (4m12s)", "QUEUED (#3/41)",
+               "https://x/casper-log.gz", "https://x/tomb-log.gz",
+               "Summary:", "1 pass", "1 fail", "1 running", "1 queued",
+               "Full results:"]:
+    check("lp contains %r" % needle, needle in lp)
+for bad in ["##", "**", "`", "[1]", "[Full results](", "|---"]:
+    check("lp lacks %r" % bad, bad not in lp)
+paras = lp.split("\n\n")
+check("lp running paragraph has no URL",
+      all("http" not in p for p in paras if "RUNNING" in p))
+check("lp queued paragraph has no URL",
+      all("http" not in p for p in paras if "QUEUED" in p))
 
 # --- export: JSON -----------------------------------------------------------
 j = m.export_json("stonking", "bamf0/foo", "bamf0", "foo",
@@ -189,6 +226,9 @@ check("json has ppa", parsed["ppa"] == "bamf0/foo")
 check("json has casper fail", parsed["packages"][0]["archs"]["amd64"]["state"] == "fail")
 check("json has url", parsed["packages"][0]["archs"]["amd64"]["url"] == "https://x/casper/")
 check("json has summary", "fail" in parsed["summary"])
+check("json results_url is ppa page",
+      parsed["results_url"] == "https://autopkgtest.ubuntu.com/user/bamf0/ppa/foo",
+      parsed.get("results_url"))
 
 # --- logs: parse_log_sections + parse_log_summary ---------------------------
 sample_log = """\

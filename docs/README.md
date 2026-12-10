@@ -133,15 +133,39 @@ Gathers current results, identifies failed tests (`fail`, `error`, `tmpfail`), l
 
 ## Exporting results
 
-Paste-ready output for Launchpad merge proposal comments:
+Paste-ready output for Launchpad merge proposals:
 
 ```bash
-ppa-autopkgtest export                           # Markdown (default)
-ppa-autopkgtest export --format text              # plain text
-ppa-autopkgtest export --format json              # machine-readable
+ppa-autopkgtest export                           # plain text for Launchpad (default)
+ppa-autopkgtest export --format markdown         # GitHub-flavored Markdown
+ppa-autopkgtest export --format json             # machine-readable
 ```
 
-Markdown output uses reference-style links to keep the table clean:
+The default format is plain text because Launchpad does not render Markdown:
+merge-proposal descriptions show tables, emphasis and reference-style links
+as literal characters, and only bare URLs are auto-linked. The default output
+therefore avoids all Markdown syntax and uses plain URLs in
+blank-line-separated paragraphs, which Launchpad renders cleanly:
+
+```
+Autopkgtest results for ppa:bamf0/foo, release stonking
+
+casper 26.10.0 amd64: FAIL (6m37s) — https://autopkgtest.ubuntu.com/results/…/casper/20260903_143723_2f152@/log.gz
+
+casper 26.10.0 arm64: RUNNING (4m12s)
+
+tomb 2.13+dfsg-1 amd64: PASS (2m27s) — https://autopkgtest.ubuntu.com/results/…/tomb/20260904_124415_c6189@/log.gz
+
+tomb 2.13+dfsg-1 arm64: QUEUED (#3/41)
+
+Summary: 1 pass, 1 fail, 1 running, 1 queued
+
+Full results: https://autopkgtest.ubuntu.com/user/bamf0/ppa/foo
+```
+
+`--format markdown` emits a GitHub-flavored Markdown table (not for Launchpad
+— it does not render there) with reference-style links to keep the table
+clean, for GitHub and other forges that do render Markdown:
 
 ```markdown
 ## Autopkgtest results
@@ -156,7 +180,7 @@ Markdown output uses reference-style links to keep the table clean:
 
 **Summary:** 1 pass · 1 fail
 
-[Full results](https://autopkgtest.ubuntu.com/results/autopkgtest-stonking-…/)
+[Full results](https://autopkgtest.ubuntu.com/user/bamf0/ppa/stonking-sudo-universe-transition-depends-sudo)
 
 
 [1]: https://autopkgtest.ubuntu.com/results/…/casper/20260903_143723_2f152@/log.gz
